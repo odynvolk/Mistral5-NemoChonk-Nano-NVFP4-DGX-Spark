@@ -1,0 +1,144 @@
+# Mistral 5 Nano (NemoChonk 95B-A7B) NVFP4 on One DGX Spark: 51 tok/s single, 121 tok/s at 4, 1M context
+
+This is my production setup for [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark (GB10, sm_121). It uses my NVFP4 checkpoint [sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4](https://huggingface.co/sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4) and Mistral's vLLM fork with my patches for sm_121:
+
+- The routed experts run on FlashInfer's native FP4 kernels.
+- Most of the BF16 trunk is quantized to NVFP4 or FP8 at load.
+- The output head is 8-bit and still returns FP32 logits.
+- The built-in MTP drafter runs at depth 1.
+
+The full 1,048,576-token context, vision, tool calling and reasoning all work, with 4 concurrent users. It has served my endpoint since 17 December 2026.
+
+Mistral's reference engine supports Hopper (sm_90) and datacenter Blackwell (sm_100/103) only. Its Blackwell MoE kernels, FlashMLA sparse attention and MXFP8 GEMMs don't run on GB10, and several precompiled kernels in its wheel carry CUDA 13.2 PTX that the Spark's driver 580 (CUDA 13.0) refuses.
+
+## Speed
+
+Decode tok/s on one DGX Spark. Prompts: "write a CLI task manager with tests" (code) and "write a 900-word narrative" (prose). Settings: 512 output tokens, temp 0, default reasoning effort (`high`).
+
+- **One user:** decode rate after the first token.
+- **4 users:** all tokens from 4 simultaneous requests divided by the batch's wall time.
+
+| Setup | MTP | One user, code / prose | 4 users, code / prose |
+| --- | ---: | ---: | ---: |
+| FP8 trunk, BF16 head (closest to Mistral's own path) | 0 | 29.9 / 29.9 | 88.9 / 88.7 |
+| FP8 trunk, BF16 head | 1 | 36.4 / 35.8 | 100.1 / 100.2 |
+| FP8 trunk, BF16 head | 3 | 30.5 / 30.4 | 84.3 / 81.0 |
+| FP8 trunk, FP8 head | 1 | 45.8 / 43.8 | 116.2 / 111.7 |
+| FP8 trunk, FP8 head | 2 | 45.3 / 40.7 | 112.1 / 101.5 |
+| FP8 trunk, FP8 head | 3 | 43.2 / 39.5 | 102.3 / 92.5 |
+| Mixed NVFP4/FP8 trunk, FP8 head | 0 | 41.9 / 41.8 | 106.4 / 103.8 |
+| **Mixed NVFP4/FP8 trunk, FP8 head (default)** | **1** | **50.8 / 48.7** | **121.2 / 119.3** |
+| Mixed NVFP4/FP8 trunk, FP8 head | 2 | 48.7 / 48.4 | 119.0 / 114.8 |
+
+Raw results are in [`results/`](results/).
+
+**Decode is memory-bandwidth bound.** At ~273 GB/s, the bytes read per token set the speed. With the checkpoint's BF16 output head, a token reads about 7 GB:
+
+| Part | Share of the bytes read per token |
+| --- | --- |
+| FP8 trunk | ~4.2 GB |
+| BF16 head (262,144 × 3,072) | 1.6 GB |
+| 10 of 512 experts × 28 layers, NVFP4 | ~0.95 GB |
+| FP32 router | ~0.2 GB |
+
+The 8-bit head is the cheapest win: +25% at one user for almost no quality change.
+
+**MTP depth 1 is the sweet spot on GB10.** Each draft token wakes up to 10 more experts per MoE layer, so deeper drafts cost more to verify than they save.
+
+## Quality
+
+The checks below use teacher-forced logits over the full 262,144-token vocabulary, on 2,048 held-out positions (4 technical prose excerpts and 4 code excerpts). KL is forward KL from the BF16-trunk reference, in nats per token.
+
+| Trunk / head | Perplexity | KL vs BF16 |
+| --- | ---: | ---: |
+| BF16 / BF16 | 4.1409 | 0 |
+| FP8 / BF16 | 4.1875 | 0.0285 |
+| FP8 / FP8 | 4.1970 | 0.0290 |
+| **Mixed NVFP4/FP8 / FP8 (default)** | **4.3037** | **0.0659** |
+
+**The mixed trunk costs about 2.5% perplexity against FP8/FP8 in exchange for ~11% more speed.** If you want the lower-drift path, `TRUNK=fp8` keeps every trunk linear at FP8 (45.8 tok/s).
+
+The reference above already uses my NVFP4 experts with 4-bit activations, so these numbers measure the trunk and head changes only, not the distance to Mistral's stock MXFP4 path.
+
+**Functional checks**, through my endpoint at 1M context, all pass:
+- math, code, tool calls (including forced and agent-style), images, streaming;
+- a 60,034-token needle lookup.
+
+## What changed and why
+
+| Component | On GB10 here | Why |
+| --- | --- | --- |
+| Routed experts | My NVFP4 repack, FlashInfer CUTLASS NVFP4 fused MoE (W4A4) built for `sm_121a` | The fork's MXFP4 paths are SM100 CuTe-DSL or Hopper Humming. GB10 has native FP4. |
+| Expert activation | Mistral's clamped squared ReLU, `relu(L·tanh(x/L))²`, added to FlashInfer's SM12x NVFP4 path ([`scripts/patch-flashinfer.py`](scripts/patch-flashinfer.py)) | FlashInfer only had it for SM10x. Plain ReLU² would change the model. |
+| Trunk linears | 152 projections in NVFP4 W4A4 (FlashInfer CUTLASS), the rest FP8 per-channel (CUTLASS), quantized at load from the BF16 checkpoint | Blocks 0, 1, 2, 12, 13, 17, 25, 27, 38, 39 and the sparse-attention indexer stay FP8. They are the first and last two blocks plus the six with the highest NVFP4 weight error. Activation scales: [`tuning/fp4-modules.json`](tuning/fp4-modules.json). |
+| Output head | FP8 per-channel. The GEMM outputs BF16, which is cast to FP32 before the logits processor. | The model uses FP32 logits (`unemb_logits_in_fp32`), and vLLM refused any quantized head with a different head dtype. |
+| MTP | Depth 1. The drafter shares the FP8 head; its linears are FP8. | A separate low-bit draft head hit the same CUDA 13.2 PTX problem in Marlin. |
+| Sparse attention (DSA) | The fork's Triton sparse-MQA path, FP8 KV (`fp8_ds_mla`) | FlashMLA's SM100 kernels need tcgen05. |
+| Linear attention (GDP) | The fork's non-SM100 FLA/Triton path | |
+| Vision encoder | `--mm-encoder-attn-backend TORCH_SDPA` | The wheel's FlashAttention has only CUDA 13.2 PTX, so it fails with `cudaErrorUnsupportedPtxVersion` on driver 580. |
+| Weight loading | The NVFP4 expert scales are tagged for the fork's legacy MoE loader | Without that, loading stops with `quant method must be one of [...]`. |
+
+All engine changes are one diff against the fork: [`patches/nemochonk-sm121.diff`](patches/nemochonk-sm121.diff), 9 files, +257 lines.
+
+## Install
+
+You need a DGX Spark with Docker and the NVIDIA runtime, plus about 70 GB for the weights and about 50 GB for the image.
+
+```bash
+git clone https://github.com/sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark.git
+cd Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark
+hf download sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4 --local-dir ~/models/NemoChonk-Nano-95B-A7B-Preview-NVFP4
+./build.sh      # clones Mistral's fork at the pinned commit, applies my diff, builds the image (~20-30 min)
+./start.sh      # port 8000 on localhost, model name "nemochonk"
+```
+
+`build.sh` starts from the public `lmsysorg/sglang` arm64 image, pinned by digest, for its CUDA 13.0 toolkit and Python environment. On top of it, it:
+
+- installs PyTorch 2.14.0+cu132 and the fork's requirements;
+- installs the aarch64 vLLM wheel pinned by Mistral's model card (`5443de9e`);
+- lays the patched fork sources over the wheel;
+- patches FlashInfer 0.7.6.post1 and prebuilds its fused-MoE module for `sm_121a`.
+
+It compiles no CUDA code apart from that MoE module.
+
+The first start takes 3–5 minutes: about 40 s to load weights, plus JIT and CUDA graph capture. The weights take about 59 GiB. At `MEMORY=0.80`, the KV pool holds about 6.1M tokens, which is about six full 1M-token requests.
+
+### Settings (`start.sh`)
+
+| Variable | Default | |
+| --- | --- | --- |
+| `TRUNK` | `nvfp4` | `fp8` = every trunk linear FP8 (slower, closer to the original) |
+| `FP8_HEAD` | `1` | `0` = BF16 head |
+| `MTP` | `1` | draft tokens per step, `0` = off |
+| `CONTEXT` | `1048576` | |
+| `MEMORY` | `0.80` | vLLM `--gpu-memory-utilization` |
+| `SEQS` | `4` | concurrent requests |
+| `PORT` / `NAME` / `MODEL_DIR` / `IMAGE` | | |
+
+Check the server with `NANO_URL=http://127.0.0.1:8000 python3 eval/checks.py smoke`, which runs math, code, a tool call and an image. Benchmark it with `python3 eval/checks.py bench > out.jsonl && python3 eval/benchsum.py out.jsonl`.
+
+## Using it
+
+The API is OpenAI-compatible. Mistral recommends `temperature 1.0`, `top_p 1.0`, `min_p 0.005`. Through the Mistral tokenizer path:
+
+- `reasoning_effort` accepts only `low`, `high` and `max`;
+- `chat_template_kwargs` is rejected (HTTP 400);
+- **reasoning can't be switched off**: `low` is the shortest, and it still returns a brief reasoning block.
+
+If your clients were written for Qwen-style servers (`enable_thinking`, `medium`/`xhigh`), translate those requests in front of the server. My proxy maps "thinking off" to `low`, `medium` to `high` and `xhigh` to `max`, and drops `chat_template_kwargs`.
+
+## Known limits
+
+- **It's a preview model on a day-one engine fork.** Expect the fork to move.
+- **The expert activations are 4-bit (W4A4) with a fixed global scale of 1.0.** The trunk's NVFP4 activation scales come from two short calibration prompts. Both are places where quality could still be won back.
+- **Full-length 1M prompts haven't been sent.** The engine boots and answers at a 1M limit, and the longest prompt I tested is 60K tokens.
+- **Startup logs warn that FlashInfer's cubin and JIT-cache packages (0.7.4) don't match FlashInfer 0.7.6.post1.** That's expected: kernels JIT-compile on first use.
+- **The license has a commercial condition.** Mistral 5 Nano is under the Mistral 5 Ecosystem Open-Weight License. "Model as a Service" use and organizations above $1B revenue need a separate agreement with Mistral.
+
+## Credits
+
+- [Mistral AI](https://mistral.ai), with NVIDIA, for Mistral 5 Nano and the [NemoChonk vLLM fork](https://github.com/mistral/Mistral5-NemoChonk-Preview) (Apache-2.0).
+- [vLLM](https://github.com/vllm-project/vllm), [FlashInfer](https://github.com/flashinfer-ai/flashinfer) (CUTLASS NVFP4 GEMM and fused MoE), [flash-linear-attention](https://github.com/fla-org/flash-linear-attention), [Triton](https://github.com/triton-lang/triton).
+- The 8-bit-head and MTP-depth lessons come from my earlier [Qwen3.8 Flash-Next](https://github.com/sojufx/sojufx-Qwen3.8-Flash-Next) and [Qwen4](https://github.com/sojufx/Qwen4-35B-A3B-NVFP4-DGX-Spark-Recipe) recipes.
+
+My patches and scripts are Apache-2.0 ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). This repo contains no weights.
