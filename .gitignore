@@ -1,0 +1,3 @@
+engine/
+*.log
+build.pid
