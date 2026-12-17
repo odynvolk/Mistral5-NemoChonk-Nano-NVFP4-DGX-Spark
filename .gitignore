@@ -1,3 +1,4 @@
 engine/
 *.log
 build.pid
+__pycache__/
