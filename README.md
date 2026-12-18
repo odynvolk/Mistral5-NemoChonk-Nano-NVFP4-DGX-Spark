@@ -1,11 +1,12 @@
-# Mistral 5 Nano (NemoChonk 95B-A7B) NVFP4 on One DGX Spark: 51 tok/s single, 121 tok/s at 4, 1M context
+# Mistral 5 Nano (NemoChonk 95B-A7B) NVFP4 on One DGX Spark: 60 tok/s single, 139 tok/s at 4, 1M context
 
 This is my production setup for [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark (GB10, sm_121). It uses my NVFP4 checkpoint [sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4](https://huggingface.co/sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4) and Mistral's vLLM fork with my patches for sm_121:
 
 - The routed experts run on FlashInfer's native FP4 kernels.
 - Most of the BF16 trunk is quantized to NVFP4 or FP8 at load.
-- The output head is 8-bit and still returns FP32 logits.
-- The built-in MTP drafter runs at depth 1.
+- The output head is 8-bit and still returns FP32 logits. When decoding, a 2-bit copy screens the vocabulary first and the 8-bit head rescores only the candidates exactly.
+- Decode steps of 1–8 tokens run the experts on FlashInfer's b12x kernel.
+- The built-in MTP drafter runs at depth 1 and scores only the 32K most used tokens.
 
 The full 1,048,576-token context, vision, tool calling and reasoning all work, with 4 concurrent users. It has served my endpoint since 17 December 2026.
 
@@ -27,8 +28,13 @@ Decode tok/s on one DGX Spark. Prompts: "write a CLI task manager with tests" (c
 | FP8 trunk, FP8 head | 2 | 45.3 / 40.7 | 112.1 / 101.5 |
 | FP8 trunk, FP8 head | 3 | 43.2 / 39.5 | 102.3 / 92.5 |
 | Mixed NVFP4/FP8 trunk, FP8 head | 0 | 41.9 / 41.8 | 106.4 / 103.8 |
-| **Mixed NVFP4/FP8 trunk, FP8 head (default)** | **1** | **50.8 / 48.7** | **121.2 / 119.3** |
+| Mixed NVFP4/FP8 trunk, FP8 head | 1 | 50.8 / 48.7 | 121.2 / 119.3 |
 | Mixed NVFP4/FP8 trunk, FP8 head | 2 | 48.7 / 48.4 | 119.0 / 114.8 |
+| + 32K-vocab drafter head | 1 | 54.8 / 52.7 | 129.4 / 126.1 |
+| + b12x decode MoE | 1 | 56.4 / 57.1 | 137.2 / 131.4 |
+| **+ 2-bit head screen (default)** | **1** | **59.9 / 60.7** | **139.4 / 134.6** |
+
+The last three rows were measured on 18 December 2026, each against a fresh run of the row above. Run-to-run noise is about ±2%.
 
 Raw results are in [`results/`](results/).
 
@@ -45,6 +51,23 @@ The 8-bit head is the cheapest win: +25% at one user for almost no quality chang
 
 **MTP depth 1 is the sweet spot on GB10.** Each draft token wakes up to 10 more experts per MoE layer, so deeper drafts cost more to verify than they save.
 
+**After that, the head was the biggest cost.** A profile of one decode step (main model plus MTP verify) showed:
+
+| Part | Share of the step |
+| --- | ---: |
+| Routed experts | 35% |
+| Trunk GEMMs | 21% |
+| Output head, main + drafter | 21% |
+| Shared and dense FFN | 12% |
+| Linear attention | 7% |
+| GPU idle | 1% |
+
+The trunk GEMMs already ran at ~82% of bandwidth, and faster small-batch kernels for them gained nothing end to end. So the last three speedups cut bytes instead:
+
+- **32K-vocab drafter head.** The drafter scores only the 32,768 tokens that cover my real traffic; the main model still verifies against the full vocabulary, so the output doesn't change. +10% at one user.
+- **b12x decode MoE.** FlashInfer's SM12x static MoE kernel is 11–16% faster than CUTLASS at 1–4 tokens. I added the clamped activation to it ([`scripts/patch-flashinfer-b12x.py`](scripts/patch-flashinfer-b12x.py)); larger batches and prefill stay on CUTLASS. +5%.
+- **2-bit head screen.** A 2-bit group-64 copy of the head (~250 MB) scores the whole vocabulary; every token within 10 nats of the best (up to 512) is rescored exactly with the 8-bit head, and the rest are dropped. The head step goes from 3.5 ms to 1.3 ms. +5%.
+
 ## Quality
 
 The checks below use teacher-forced logits over the full 262,144-token vocabulary, on 2,048 held-out positions (4 technical prose excerpts and 4 code excerpts). KL is forward KL from the BF16-trunk reference, in nats per token.
@@ -57,6 +80,10 @@ The checks below use teacher-forced logits over the full 262,144-token vocabular
 | **Mixed NVFP4/FP8 / FP8 (default)** | **4.3037** | **0.0659** |
 
 **The mixed trunk costs about 2.5% perplexity against FP8/FP8 in exchange for ~11% more speed.** If you want the lower-drift path, `TRUNK=fp8` keeps every trunk linear at FP8 (45.8 tok/s).
+
+**The drafter vocabulary and the head screen don't change the output.** Greedy output was identical token for token on my 5 check prompts with each one on. Over 2,052 audited decode positions, the screen never missed the top token or any token that `min_p 0.005` would keep, and the rescored logits matched the full head exactly. Prefill and requests for logprobs use the full head.
+
+**The b12x MoE changes rounding only.** Against CUTLASS on real expert weights it differs by 0.27–0.28% relative L2, the NVFP4 noise level. Greedy output drifts after 12–30 tokens, as it does when MTP is simply switched off. On my 488-question eval (arithmetic with and without reasoning, code run against tests, tool calls, 16K-token needles), the full default setup scores 486/488, against 485/488 before these three changes.
 
 The reference above already uses my NVFP4 experts with 4-bit activations, so these numbers measure the trunk and head changes only, not the distance to Mistral's stock MXFP4 path.
 
@@ -72,13 +99,15 @@ The reference above already uses my NVFP4 experts with 4-bit activations, so the
 | Expert activation | Mistral's clamped squared ReLU, `relu(L·tanh(x/L))²`, added to FlashInfer's SM12x NVFP4 path ([`scripts/patch-flashinfer.py`](scripts/patch-flashinfer.py)) | FlashInfer only had it for SM10x. Plain ReLU² would change the model. |
 | Trunk linears | 152 projections in NVFP4 W4A4 (FlashInfer CUTLASS), the rest FP8 per-channel (CUTLASS), quantized at load from the BF16 checkpoint | Blocks 0, 1, 2, 12, 13, 17, 25, 27, 38, 39 and the sparse-attention indexer stay FP8. They are the first and last two blocks plus the six with the highest NVFP4 weight error. Activation scales: [`tuning/fp4-modules.json`](tuning/fp4-modules.json). |
 | Output head | FP8 per-channel. The GEMM outputs BF16, which is cast to FP32 before the logits processor. | The model uses FP32 logits (`unemb_logits_in_fp32`), and vLLM refused any quantized head with a different head dtype. |
-| MTP | Depth 1. The drafter shares the FP8 head; its linears are FP8. | A separate low-bit draft head hit the same CUDA 13.2 PTX problem in Marlin. |
+| MTP | Depth 1. The drafter's linears are FP8; its head is a 32,768-row slice of the FP8 head ([`tuning/draft-vocab-32768.json`](tuning/draft-vocab-32768.json)). | A separate low-bit draft head hit the same CUDA 13.2 PTX problem in Marlin. Slicing needs no new kernel. |
+| Decode MoE | b12x static kernel for 1–8 tokens with the clamped activation, CUTLASS above that | CUTLASS's grouped GEMM is built for large batches. |
+| Head screen | 2-bit group-64 copy (register-only FP16 dequant, no lookup table), margin 10 nats, cap 512, exact FP8 rescore ([`q2head/`](q2head/)) | The head was a fifth of every decode step. |
 | Sparse attention (DSA) | The fork's Triton sparse-MQA path, FP8 KV (`fp8_ds_mla`) | FlashMLA's SM100 kernels need tcgen05. |
 | Linear attention (GDP) | The fork's non-SM100 FLA/Triton path | |
 | Vision encoder | `--mm-encoder-attn-backend TORCH_SDPA` | The wheel's FlashAttention has only CUDA 13.2 PTX, so it fails with `cudaErrorUnsupportedPtxVersion` on driver 580. |
 | Weight loading | The NVFP4 expert scales are tagged for the fork's legacy MoE loader | Without that, loading stops with `quant method must be one of [...]`. |
 
-All engine changes are one diff against the fork: [`patches/nemochonk-sm121.diff`](patches/nemochonk-sm121.diff), 9 files, +257 lines.
+All engine changes are one diff against the fork: [`patches/nemochonk-sm121.diff`](patches/nemochonk-sm121.diff), 11 files, +423 lines. The head screen is a small package in [`q2head/`](q2head/).
 
 ## Install
 
@@ -97,11 +126,10 @@ hf download sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4 --local-dir ~/models/Nem
 - installs PyTorch 2.14.0+cu132 and the fork's requirements;
 - installs the aarch64 vLLM wheel pinned by Mistral's model card (`5443de9e`);
 - lays the patched fork sources over the wheel;
-- patches FlashInfer 0.7.6.post1 and prebuilds its fused-MoE module for `sm_121a`.
+- patches FlashInfer 0.7.6.post1 and prebuilds its fused-MoE module for `sm_121a`;
+- adds the clamped activation to FlashInfer's b12x kernel and compiles the head-screen kernel.
 
-It compiles no CUDA code apart from that MoE module.
-
-The first start takes 3–5 minutes: about 40 s to load weights, plus JIT and CUDA graph capture. The weights take about 59 GiB. At `MEMORY=0.80`, the KV pool holds about 6.1M tokens, which is about six full 1M-token requests.
+The first `start.sh` builds the 2-bit head screen from the checkpoint into `./state` (once, about a minute). The first server start then takes about 5–10 minutes: about 40 s to load weights, plus JIT and CUDA graph capture. The weights take about 59 GiB. At `MEMORY=0.80`, the KV pool holds about 6.1M tokens, which is about six full 1M-token requests.
 
 ### Settings (`start.sh`)
 
@@ -109,7 +137,11 @@ The first start takes 3–5 minutes: about 40 s to load weights, plus JIT and CU
 | --- | --- | --- |
 | `TRUNK` | `nvfp4` | `fp8` = every trunk linear FP8 (slower, closer to the original) |
 | `FP8_HEAD` | `1` | `0` = BF16 head |
+| `Q2_HEAD` | `1` | 2-bit head screen when decoding (needs `FP8_HEAD=1`), `0` = full head every step |
+| `B12X` | `1` | b12x MoE for decode steps of 1–8 tokens, `0` = CUTLASS everywhere |
 | `MTP` | `1` | draft tokens per step, `0` = off |
+| `DRAFT_VOCAB` | `1` | drafter scores the 32K most used tokens, `0` = full vocabulary |
+| `STATE_DIR` | `./state` | where the head screen is built |
 | `CONTEXT` | `1048576` | |
 | `MEMORY` | `0.80` | vLLM `--gpu-memory-utilization` |
 | `SEQS` | `4` | concurrent requests |
@@ -139,6 +171,7 @@ If your clients were written for Qwen-style servers (`enable_thinking`, `medium`
 
 - [Mistral AI](https://mistral.ai), with NVIDIA, for Mistral 5 Nano and the [NemoChonk vLLM fork](https://github.com/mistral/Mistral5-NemoChonk-Preview) (Apache-2.0).
 - [vLLM](https://github.com/vllm-project/vllm), [FlashInfer](https://github.com/flashinfer-ai/flashinfer) (CUTLASS NVFP4 GEMM and fused MoE), [flash-linear-attention](https://github.com/fla-org/flash-linear-attention), [Triton](https://github.com/triton-lang/triton).
+- The 2-bit head screen follows the screen-and-rescore idea in [ZackO2o/NemoChonk-Nano-95B-DGXSpark](https://github.com/ZackO2o/NemoChonk-Nano-95B-DGXSpark) (patch 31), reimplemented for vLLM. The reduced-vocab drafter head follows FR-Spec (frequency-ranked speculative sampling).
 - The 8-bit-head and MTP-depth lessons come from my earlier [Qwen3.8 Flash-Next](https://github.com/sojufx/sojufx-Qwen3.8-Flash-Next) and [Qwen4](https://github.com/sojufx/Qwen4-35B-A3B-NVFP4-DGX-Spark-Recipe) recipes.
 
 My patches and scripts are Apache-2.0 ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). This repo contains no weights.

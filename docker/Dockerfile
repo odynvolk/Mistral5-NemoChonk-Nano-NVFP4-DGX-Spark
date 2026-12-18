@@ -20,6 +20,15 @@ COPY scripts/patch-flashinfer.py /tmp/patch-flashinfer.py
 ENV CUDA_HOME=/usr/local/cuda-13.0 TORCH_CUDA_ARCH_LIST=12.1 FLASHINFER_CUDA_ARCH_LIST=12.1a MAX_JOBS=2
 RUN python /tmp/patch-flashinfer.py \
  && python -c 'from flashinfer.jit.fused_moe import gen_cutlass_fused_moe_sm120_module; gen_cutlass_fused_moe_sm120_module().build(verbose=False)'
-COPY tuning/fp4-modules.json /tuning/fp4-modules.json
+# b12x static MoE kernel (decode steps of 1-8 tokens) with the same clamped activation.
+COPY scripts/patch-flashinfer-b12x.py /tmp/patch-flashinfer-b12x.py
+RUN python /tmp/patch-flashinfer-b12x.py
+# 2-bit screen + exact FP8 rescore for the output head (the screening weights are built at first start).
+COPY q2head /tmp/q2head
+RUN dest="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/nemo_q2_head" \
+ && mkdir -p "$dest" && cp /tmp/q2head/*.py "$dest/" \
+ && "$CUDA_HOME/bin/nvcc" -O3 -std=c++17 -arch=sm_121a -shared -Xcompiler -fPIC /tmp/q2head/screen.cu -o "$dest/screen.so" \
+ && rm -rf /tmp/q2head
+COPY tuning/fp4-modules.json tuning/draft-vocab-32768.json /tuning/
 WORKDIR /engine
 ENTRYPOINT ["python", "-m", "vllm.entrypoints.cli.main"]

@@ -171,10 +171,10 @@ index 9aec288..afc9125 100644
          )
 diff --git a/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py b/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py
 new file mode 100644
-index 0000000..7e0684d
+index 0000000..46fc155
 --- /dev/null
 +++ b/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,238 @@
 +import os
 +import json
 +import re
@@ -295,6 +295,64 @@ index 0000000..7e0684d
 +        layer.w13_input_scale.data.fill_(1.0)
 +        layer.w2_input_scale.data.fill_(1.0)
 +        super().process_weights_after_loading(layer)
++        if os.environ.get("NEMO_B12X_DECODE") == "1":
++            self._init_b12x_decode(layer)
++
++    def _init_b12x_decode(self, layer):
++        from flashinfer.cute_dsl.utils import convert_sf_to_mma_layout
++        from flashinfer.fused_moe.cute_dsl.b12x_moe import B12xMoEWrapper
++        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
++        from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
++
++        if not (
++            self.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTLASS
++            and layer.activation == MoEActivation.CLAMPED_RELU2_NO_MUL
++            and self.moe.activation_clamped_relu2_limit == 16.0
++            and layer.expert_map is None
++            and not layer.apply_router_weight_on_input
++            and layer.global_num_experts == layer.w13_weight.shape[0]
++        ):
++            raise RuntimeError("Unsupported NemoChonk b12x decode configuration")
++
++        def mma(scales):
++            experts, rows, columns = scales.shape
++            return convert_sf_to_mma_layout(
++                scales.flatten(0, 1), m=rows, k=columns * 16, num_groups=experts,
++            )
++
++        self._b12x_scales = (mma(layer.w13_weight_scale), mma(layer.w2_weight_scale))
++        self._b12x_one = torch.ones((), device=layer.w13_weight.device)
++        self._b12x_decode = B12xMoEWrapper(
++            num_experts=layer.global_num_experts,
++            top_k=self.moe.experts_per_token,
++            hidden_size=layer.w2_weight.shape[1],
++            intermediate_size=layer.w13_weight.shape[1],
++            use_cuda_graph=True,
++            max_num_tokens=8,
++            activation="relu2",
++            source_format="modelopt_nvfp4",
++        )
++
++    def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
++        wrapper = getattr(self, "_b12x_decode", None)
++        if wrapper is None or not 1 <= x.shape[0] <= 8 or shared_experts is not None:
++            return super().apply(
++                layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input,
++            )
++
++        from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import moe_dispatch
++
++        previous = moe_dispatch._FORCED_BACKEND
++        moe_dispatch._FORCED_BACKEND = "static"
++        try:
++            return wrapper.run(
++                x, layer.w13_weight, self._b12x_scales[0], layer.w2_weight,
++                self._b12x_scales[1], topk_ids.to(torch.int32), topk_weights,
++                w1_alpha=layer.w13_weight_scale_2, w2_alpha=layer.w2_weight_scale_2,
++                fc2_input_scale=self._b12x_one, input_global_scale=self._b12x_one,
++            )
++        finally:
++            moe_dispatch._FORCED_BACKEND = previous
 +
 +
 +class MistralFp8Head(Fp8PtpcOnlineLinearMethod):
@@ -375,6 +433,46 @@ index dd534d6..576bec4 100644
              if quantization.get("qformat_classif") is not None:
                  raise NotImplementedError(
                      "MXFP8 checkpoints with a quantized output head are not supported"
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 8dc1aaa..f01fb1c 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -18,6 +18,12 @@ instead of embedding feature-specific logic directly.
+ 
+ import functools
+ import gc
++import os
++
++if os.environ.get("NEMO_Q2_HEAD") == "1":
++    from nemo_q2_head import integration as nemo_q2
++else:
++    nemo_q2 = None
+ import time
+ from collections.abc import Generator, Iterable
+ from contextlib import AbstractContextManager, contextmanager, nullcontext
+@@ -1396,6 +1402,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             if self.encoder_cache is not None:
+                 self.encoder_cache.add_request(req_id, new_req_data.mm_features)
+ 
++            if nemo_q2 is not None:
++                if not hasattr(self, "_q2_safe_slots"):
++                    self._q2_safe_slots = {}
++                self._q2_safe_slots[req_index] = nemo_q2.eligible(sampling_params, new_req_data.lora_request, req_id)
+             self.model_state.add_request(req_index, new_req_data)
+             mrope_position_delta = self.model_state.get_mrope_position_delta(req_index)
+             if mrope_position_delta is not None:
+@@ -1816,7 +1826,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             logits = logits[:, : self.vocab_size]
+         else:
+             sample_hidden_states = hidden_states[input_batch.logits_indices]
+-            logits = self.model_state.compute_sample_logits(sample_hidden_states)
++            if nemo_q2 is not None:
++                logits = nemo_q2.sample(self, sample_hidden_states, input_batch, grammar_output)
++            else:
++                logits = self.model_state.compute_sample_logits(sample_hidden_states)
+ 
+         if self.masked_token_ids is not None:
+             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
 diff --git a/vllm/v1/worker/gpu/sample/prompt_logprob.py b/vllm/v1/worker/gpu/sample/prompt_logprob.py
 index c5d99ac..51cd13d 100644
 --- a/vllm/v1/worker/gpu/sample/prompt_logprob.py
@@ -421,3 +519,132 @@ index 03baf80..ace2dcd 100644
      ):
          raise ValueError(
              "draft_lm_head_quantization needs the lm_head to run in the "
+diff --git a/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py b/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
+index 8366abd..74349f9 100644
+--- a/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
+@@ -1,16 +1,82 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import copy
++import json
++import os
++from dataclasses import replace
++from pathlib import Path
++
++import torch
+ import torch.nn as nn
+ 
++from vllm.logger import init_logger
++from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
++from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+ from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
+ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
+     TargetDependentARSpeculator,
+ )
+ 
++logger = init_logger(__name__)
++
++
++class ReducedDraftHead(nn.Module):
++    @torch.no_grad()
++    def __init__(self, model: nn.Module, path: str) -> None:
++        from vllm.model_executor.kernels.linear.fp8.cutlass import CutlassFp8LinearKernel
++        from vllm.models.mistral.mistral_large5.nvidia.nvfp4_routed_experts import (
++            MistralFp8Head,
++        )
++
++        super().__init__()
++        head = model.lm_head
++        method = head.quant_method
++        kernel = getattr(method, "fp8_linear", None)
++        if head.tp_size != 1 or not isinstance(method, MistralFp8Head) or not isinstance(
++            kernel, CutlassFp8LinearKernel
++        ):
++            raise ValueError("NEMO_DRAFT_VOCAB requires the single-GPU CUTLASS FP8 MTP head")
++        self.vocab_size = model.config.vocab_size
++        self.processor = model.logits_processor
++        ids = json.loads(Path(path).read_text())
++        if (
++            not isinstance(ids, list)
++            or not 0 < len(ids) < self.vocab_size
++            or len(ids) % 16 != 0
++            or any(type(token) is not int or not 0 <= token < self.vocab_size for token in ids)
++            or len(set(ids)) != len(ids)
++            or kernel.logical_output_size < self.vocab_size
++            or head.weight_scale.numel() != head.weight.shape[1]
++        ):
++            raise ValueError("Invalid NEMO_DRAFT_VOCAB IDs or incompatible FP8 weights")
++        ids = torch.tensor(sorted(ids), dtype=torch.long, device=head.weight.device)
++        self.register_buffer("token_ids", ids, persistent=False)
++        weight = head.weight.detach().t().view(torch.uint8).index_select(0, ids)
++        self.register_buffer("weight", weight.contiguous().view(head.weight.dtype).t(), persistent=False)
++        self.register_buffer("weight_scale", head.weight_scale.detach().index_select(0, ids).contiguous(), persistent=False)
++        self.quant_method = copy.copy(method)
++        self.quant_method.fp8_linear = type(kernel)(
++            replace(kernel.config, weight_shape=(len(ids), kernel.config.weight_shape[1])),
++            kernel.layer_param_names,
++        )
++        self.input_scale = getattr(head, "input_scale", None)
++        self.input_scale_ub = getattr(head, "input_scale_ub", None)
++        self.tp_size = 1
++        logger.info("Enabled reduced FP8 MTP head: %d/%d tokens", len(ids), self.vocab_size)
++
++    def subset_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        return self.processor(self, hidden_states)
++
++    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        logits = self.subset_logits(hidden_states)
++        full_logits = logits.new_full((*logits.shape[:-1], self.vocab_size), -torch.inf)
++        return full_logits.index_copy_(-1, self.token_ids, logits)
++
+ 
+ class MTPSpeculator(TargetDependentARSpeculator):
+     share_mtp_topk_indices: bool = False
++    reduced_head: ReducedDraftHead | None = None
+ 
+     def load_draft_model(
+         self,
+@@ -18,6 +84,9 @@ class MTPSpeculator(TargetDependentARSpeculator):
+         target_attn_layer_names: set[str],
+     ) -> nn.Module:
+         draft_model = load_eagle_model(target_model, self.vllm_config)
++        vocab_path = os.environ.get("NEMO_DRAFT_VOCAB")
++        if vocab_path:
++            self.reduced_head = ReducedDraftHead(draft_model, vocab_path)
+         if hasattr(draft_model.model, "set_prefill_rows"):
+             # bind before capture; replay reads the indices updated in place
+             # by prepare_prefill_inputs, including rejected and padded rows.
+@@ -39,6 +108,31 @@ class MTPSpeculator(TargetDependentARSpeculator):
+         )
+         return draft_model
+ 
++    def compute_draft_logits(self, hidden_states: torch.Tensor, spec_step_idx: int) -> torch.Tensor:
++        if self.reduced_head is not None:
++            return self.reduced_head(hidden_states)
++        return super().compute_draft_logits(hidden_states, spec_step_idx)
++
++    def sample_draft(
++        self,
++        hidden_states: torch.Tensor,
++        sample_src_positions: torch.Tensor,
++        idx_mapping: torch.Tensor,
++        temperature: torch.Tensor,
++        seeds: torch.Tensor,
++        draft_step: torch.Tensor,
++        draft_logits: DraftLogitsCache | None,
++        spec_step_idx: int = 0,
++        num_steps: int = 1,
++    ) -> torch.Tensor:
++        if self.reduced_head is not None and draft_logits is None and self.acceptance_estimator is None:
++            indices = greedy_argmax(self.reduced_head.subset_logits(hidden_states))
++            return self.reduced_head.token_ids[indices]
++        return super().sample_draft(
++            hidden_states, sample_src_positions, idx_mapping, temperature, seeds,
++            draft_step, draft_logits, spec_step_idx, num_steps,
++        )
++
+     def on_prefill_begin(self, num_reqs: int) -> None:
+         # Step 0 computes its own top-k. Unconditional, so a step that died
+         # midway cannot leave reuse mode on.
