@@ -36,6 +36,7 @@ if [[ $MTP != 0 ]]; then
   if [[ $DRAFT_VOCAB == 1 ]]; then extra+=(-e NEMO_DRAFT_VOCAB=/tuning/draft-vocab-32768.json); fi
 fi
 docker run -d --name "$NAME" --restart unless-stopped --gpus all --ipc host \
+  -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e NEMO_TRUNK="$TRUNK" -e NEMO_FP8_HEAD="$FP8_HEAD" -e NEMO_CALIBRATE=0 "${extra[@]}" \
   -p "127.0.0.1:$PORT:8000" -v "$MODEL_DIR:/model:ro" \
   "$IMAGE" serve /model --host 0.0.0.0 --port 8000 --served-model-name nemochonk \
