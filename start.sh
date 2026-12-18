@@ -1,22 +1,42 @@
 #!/usr/bin/env bash
 # Serves Mistral 5 Nano from my NVFP4-expert checkpoint on one DGX Spark.
-# Defaults = my production setup: mixed NVFP4/FP8 trunk, FP8 output head, MTP depth 1, 1M context, 4 users.
+# Defaults = my production setup: mixed NVFP4/FP8 trunk, FP8 output head with 2-bit screen, b12x decode MoE,
+# MTP depth 1 with a 32K-vocab drafter head, 1M context, 4 users.
 set -euo pipefail
 cd "$(dirname "$0")"
 MODEL_DIR=${MODEL_DIR:-$HOME/models/NemoChonk-Nano-95B-A7B-Preview-NVFP4}
+STATE_DIR=${STATE_DIR:-$PWD/state}   # holds the generated 2-bit head screen (~250 MB)
 IMAGE=${IMAGE:-nemochonk-spark:nvfp4}
 NAME=${NAME:-nemochonk}
 PORT=${PORT:-8000}
 TRUNK=${TRUNK:-nvfp4}        # nvfp4 (fastest) | fp8 (closer to the original)
 FP8_HEAD=${FP8_HEAD:-1}      # 1 = 8-bit output head (FP32 logits kept), 0 = BF16 head
+Q2_HEAD=${Q2_HEAD:-1}        # 1 = 2-bit screen + exact FP8 rescore of the head when decoding (needs FP8_HEAD=1)
+B12X=${B12X:-1}              # 1 = b12x MoE kernel for decode steps of 1-8 tokens
 MTP=${MTP:-1}                # draft tokens per step; 1 is fastest on GB10, 0 = off
+DRAFT_VOCAB=${DRAFT_VOCAB:-1} # 1 = drafter scores only the 32K most used tokens (output unchanged)
 CONTEXT=${CONTEXT:-1048576}
 MEMORY=${MEMORY:-0.80}
 SEQS=${SEQS:-4}
+q2_file="$STATE_DIR/q2-head-g64-v1.pt"
+extra=(-e NEMO_B12X_DECODE="$B12X")
+if [[ $Q2_HEAD == 1 && $FP8_HEAD == 1 ]]; then
+  if [[ ! -s $q2_file ]]; then
+    echo "building the 2-bit head screen in $STATE_DIR (one time, ~1-2 minutes)"
+    mkdir -p "$STATE_DIR"
+    docker run --rm --gpus all --ipc host -v "$MODEL_DIR:/model:ro" -v "$STATE_DIR:/out" \
+      -w /opt/sglang/lib/python3.12/site-packages/nemo_q2_head --entrypoint python "$IMAGE" \
+      make_q2_head.py /model /out/q2-head-g64-v1.pt
+  fi
+  extra+=(-e NEMO_Q2_HEAD=1 -e NEMO_Q2_MARGIN=10 -v "$q2_file:/tuning/q2-head-g64-v1.pt:ro")
+fi
 spec=()
-if [[ $MTP != 0 ]]; then spec=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP}"); fi
+if [[ $MTP != 0 ]]; then
+  spec=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP}")
+  if [[ $DRAFT_VOCAB == 1 ]]; then extra+=(-e NEMO_DRAFT_VOCAB=/tuning/draft-vocab-32768.json); fi
+fi
 docker run -d --name "$NAME" --restart unless-stopped --gpus all --ipc host \
-  -e NEMO_TRUNK="$TRUNK" -e NEMO_FP8_HEAD="$FP8_HEAD" -e NEMO_CALIBRATE=0 \
+  -e NEMO_TRUNK="$TRUNK" -e NEMO_FP8_HEAD="$FP8_HEAD" -e NEMO_CALIBRATE=0 "${extra[@]}" \
   -p "127.0.0.1:$PORT:8000" -v "$MODEL_DIR:/model:ro" \
   "$IMAGE" serve /model --host 0.0.0.0 --port 8000 --served-model-name nemochonk \
   --tokenizer-mode mistral --config-format mistral --load-format mistral \
@@ -24,4 +44,4 @@ docker run -d --name "$NAME" --restart unless-stopped --gpus all --ipc host \
   --moe-backend flashinfer_cutlass --dtype bfloat16 --max-num-seqs "$SEQS" \
   --max-model-len "$CONTEXT" --gpu-memory-utilization "$MEMORY" \
   --mm-encoder-attn-backend TORCH_SDPA "${spec[@]}" "$@"
-echo "started $NAME on 127.0.0.1:$PORT; first start takes ~3-5 minutes (load, JIT, CUDA graphs): docker logs -f $NAME"
+echo "started $NAME on 127.0.0.1:$PORT; first start takes ~5-10 minutes (load, JIT, CUDA graphs): docker logs -f $NAME"
