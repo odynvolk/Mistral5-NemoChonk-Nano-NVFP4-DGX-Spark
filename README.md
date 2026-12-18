@@ -131,6 +131,8 @@ hf download sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4 --local-dir ~/models/Nem
 
 The first `start.sh` builds the 2-bit head screen from the checkpoint into `./state` (once, about a minute). The first server start then takes about 5–10 minutes: about 40 s to load weights, plus JIT and CUDA graph capture. The weights take about 59 GiB. At `MEMORY=0.80`, the KV pool holds about 6.1M tokens, which is about six full 1M-token requests.
 
+`start.sh` sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. Without it, long prompts fragment PyTorch's allocator: in my test one 96K-token prompt left about 17 GB of unified memory held outside the `MEMORY` budget until restart. With it, the same prompt adds about 0.5 GB, and prefill and decode speed are unchanged.
+
 ### Settings (`start.sh`)
 
 | Variable | Default | |
