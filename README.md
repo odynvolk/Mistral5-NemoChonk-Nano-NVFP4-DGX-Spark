@@ -181,6 +181,14 @@ The API is OpenAI-compatible. Mistral recommends `temperature 1.0`, `top_p 1.0`,
 
 If your clients were written for Qwen-style servers (`enable_thinking`, `medium`/`xhigh`), translate those requests in front of the server. My proxy maps "thinking off" to `low`, `medium` to `high` and `xhigh` to `max`, and drops `chat_template_kwargs`.
 
+`start.sh` passes `--enable-prompt-tokens-details`, so `usage.prompt_tokens_details.cached_tokens` shows prefix-cache hits (clients like pi otherwise always show 0 cached).
+
+### Agent clients
+
+- **Strip replayed thinking.** Hermes replays earlier thinking as both `reasoning` and `reasoning_content`, and vLLM's Mistral path renders either one into the prompt. That bloats the prompt and caused occasional loops for me. My proxy deletes `reasoning`, `reasoning_content` and `reasoning_details` from incoming messages.
+- **Match effort to the turn.** Most agent output was thinking (64% in my pi sessions). My proxy sends `high` when the last message is from the user and `low` when it's a tool result.
+- **`thinking_token_budget` is accepted but ignored** on this build. To cap thinking, I stop the stream after about 3K reasoning tokens and resend with the partial thinking as a final assistant message (`{"role":"assistant","content":"","reasoning":"..."}`) plus `"continue_final_message": true, "add_generation_prompt": false`. The model then answers or calls the tool straight away.
+
 ## Known limits
 
 - **It's a preview model on a day-one engine fork.** Expect the fork to move.
