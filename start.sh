@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Serves Mistral 5 Nano from my NVFP4-expert checkpoint on one DGX Spark.
 # Defaults = my production setup: mixed NVFP4/FP8 trunk, FP8 output head with 2-bit screen, b12x decode MoE,
-# MTP depth 1 with a 32K-vocab drafter head, 1M context, 4 users.
+# MTP depth 1 with a 32K-vocab drafter head, Florian's GDP kernels and adaptive top-k experts, 1M context, 4 users.
 set -euo pipefail
 cd "$(dirname "$0")"
 MODEL_DIR=${MODEL_DIR:-$HOME/models/NemoChonk-Nano-95B-A7B-Preview-NVFP4}
@@ -15,6 +15,8 @@ Q2_HEAD=${Q2_HEAD:-1}        # 1 = 2-bit screen + exact FP8 rescore of the head 
 B12X=${B12X:-1}              # 1 = b12x MoE kernel for decode steps of 1-8 tokens
 MTP=${MTP:-1}                # draft tokens per step; 1 is fastest on GB10, 0 = off
 DRAFT_VOCAB=${DRAFT_VOCAB:-1} # 1 = drafter scores only the 32K most used tokens (output unchanged)
+GDP_FAST=${GDP_FAST:-1}      # 1 = Florian's fused GDP decode/prefill kernels, parser cache, MTP prefill row skip
+TOPK=${TOPK:-adaptive}       # adaptive = 6-10 experts per token (90% of routing weight), full = always 10
 CONTEXT=${CONTEXT:-1048576}
 MEMORY=${MEMORY:-0.80}
 SEQS=${SEQS:-4}
@@ -29,6 +31,15 @@ if [[ $Q2_HEAD == 1 && $FP8_HEAD == 1 ]]; then
       make_q2_head.py /model /out/q2-head-g64-v1.pt
   fi
   extra+=(-e NEMO_Q2_HEAD=1 -e NEMO_Q2_MARGIN=10 -v "$q2_file:/tuning/q2-head-g64-v1.pt:ro")
+fi
+if [[ $GDP_FAST == 1 ]]; then
+  extra+=(-e VLLM_ML5_FAST_GDP_DECODE=1 -e VLLM_ML5_GDP_DECODE_FUSE_GATES=1 -e VLLM_ML5_GDP_PREFILL_PACK_QK=1
+          -e VLLM_ML5_GDP_FLA_PREFILL_CHECKPOINT=1 -e VLLM_ML5_GDP_PREFILL_FUSE=1 -e VLLM_ML5_GDP_PREFILL_ZERO_COPY=1
+          -e VLLM_ML5_GDP_PREFILL_CONV_PACK=1 -e VLLM_PARSER_DROP_INFO_CACHE=1 -e VLLM_ML5_MTP_SLICE_ROWS=1)
+fi
+if [[ $TOPK == adaptive ]]; then
+  extra+=(-e VLLM_ML5_MOE_ADAPTIVE_TOPK=1 -e VLLM_ML5_MOE_TOPK_MIN=6 -e VLLM_ML5_MOE_TOPK_CUM_MASS=0.90
+          -e VLLM_ML5_MOE_ADAPTIVE_EXCLUDE_LAYERS=0,1,27)
 fi
 spec=()
 if [[ $MTP != 0 ]]; then
