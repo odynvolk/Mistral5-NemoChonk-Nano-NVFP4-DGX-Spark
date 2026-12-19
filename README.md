@@ -1,4 +1,4 @@
-# Mistral 5 Nano (NemoChonk 95B-A7B) NVFP4 on One DGX Spark: 60 tok/s single, 139 tok/s at 4, 1M context
+# Mistral 5 Nano (NemoChonk 95B-A7B) NVFP4 on One DGX Spark: 71 tok/s single, 165 tok/s at 4, 1M context
 
 This is my production setup for [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark (GB10, sm_121). It uses my NVFP4 checkpoint [sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4](https://huggingface.co/sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4) and Mistral's vLLM fork with my patches for sm_121:
 
@@ -7,6 +7,8 @@ This is my production setup for [Mistral 5 Nano Preview](https://huggingface.co/
 - The output head is 8-bit and still returns FP32 logits. When decoding, a 2-bit copy screens the vocabulary first and the 8-bit head rescores only the candidates exactly.
 - Decode steps of 1–8 tokens run the experts on FlashInfer's b12x kernel.
 - The built-in MTP drafter runs at depth 1 and scores only the 32K most used tokens.
+- The linear-attention (GDP) layers use [Florian's](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview) fused decode and prefill kernels.
+- Each token uses 6 to 10 experts instead of always 10: it keeps the fewest that cover 90% of its routing weight (Florian's adaptive top-k).
 
 The full 1,048,576-token context, vision, tool calling and reasoning all work, with 4 concurrent users. It has served my endpoint since 17 December 2026.
 
@@ -32,9 +34,14 @@ Decode tok/s on one DGX Spark. Prompts: "write a CLI task manager with tests" (c
 | Mixed NVFP4/FP8 trunk, FP8 head | 2 | 48.7 / 48.4 | 119.0 / 114.8 |
 | + 32K-vocab drafter head | 1 | 54.8 / 52.7 | 129.4 / 126.1 |
 | + b12x decode MoE | 1 | 56.4 / 57.1 | 137.2 / 131.4 |
-| **+ 2-bit head screen (default)** | **1** | **59.9 / 60.7** | **139.4 / 134.6** |
+| + 2-bit head screen | 1 | 59.9 / 60.7 | 139.4 / 134.6 |
+| + Florian's GDP kernels | 1 | 63.0 / 63.5 | 154.8 / 146.1 |
+| + MTP prefill row skip | 1 | 63.4 / 63.8 | 150.0 / 146.0 |
+| **+ adaptive top-k experts (default)** | **1** | **70.8 / 66.3** | **164.7 / 160.1** |
 
-The last three rows were measured on 18 December 2026, each against a fresh run of the row above. Run-to-run noise is about ±2%.
+The "+ 32K-vocab drafter head" to "+ 2-bit head screen" rows were measured on 18 December 2026, each against a fresh run of the row above. The last three rows were measured on 19 December 2026 against a same-session baseline of 60.9 / 58.7 and 138.5 / 136.1. Run-to-run noise is about ±2%.
+
+**Prefill** (cold, one request): 4,023 tok/s on a 24K-token prompt with the defaults, up from 3,348 tok/s before the GDP kernels.
 
 Raw results are in [`results/`](results/).
 
@@ -68,6 +75,14 @@ The trunk GEMMs already ran at ~82% of bandwidth, and faster small-batch kernels
 - **b12x decode MoE.** FlashInfer's SM12x static MoE kernel is 11–16% faster than CUTLASS at 1–4 tokens. I added the clamped activation to it ([`scripts/patch-flashinfer-b12x.py`](scripts/patch-flashinfer-b12x.py)); larger batches and prefill stay on CUTLASS. +5%.
 - **2-bit head screen.** A 2-bit group-64 copy of the head (~250 MB) scores the whole vocabulary; every token within 10 nats of the best (up to 512) is rescored exactly with the 8-bit head, and the rest are dropped. The head step goes from 3.5 ms to 1.3 ms. +5%.
 
+**Florian's work gave the next 16%.** [0x666c6f/Mistral5-NemoChonk-Preview](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview) optimizes the same Mistral fork on GB10 from the stock MXFP4 checkpoint. Because the engine is the same, I ported three of his changes onto my NVFP4 setup ([`patches/florian-ports.diff`](patches/florian-ports.diff)):
+
+- **GDP kernels.** Fused Householder and gate kernels for decode, and fewer copies, fused Q/K packing and no forced two-chunk split for prefill. Also his cached Tekken parser drop info, which cuts time to first token. +3–8% decode, +14% prefill.
+- **MTP prefill row skip (his L2).** During prefill the drafter only runs its MoE on the rows that produce a draft token. It cut nothing measurable here: one user was within noise and the 4-user code run came out 3% lower. I kept it because the next row was measured on top of it.
+- **Adaptive top-k experts (his L8).** Each token keeps at least 6 experts, then as many as needed to reach 90% of its routing weight; layers 0, 1 and 27 keep all 10. My b12x and CUTLASS kernels can't skip a slot, so a dropped slot points at that token's top expert with weight 0: no extra expert weights are read and the slot adds exactly zero. +10% at one user.
+
+His 3-bit experts (L6) need the Humming kernels, which this setup doesn't use. His sparse W2 read (L7) didn't pay here: only about half of my NVFP4 expert activations are exactly zero, against 88% in his measurements, and my port gave wrong answers, so I dropped it.
+
 ## Quality
 
 The checks below use teacher-forced logits over the full 262,144-token vocabulary, on 2,048 held-out positions (4 technical prose excerpts and 4 code excerpts). KL is forward KL from the BF16-trunk reference, in nats per token.
@@ -82,6 +97,8 @@ The checks below use teacher-forced logits over the full 262,144-token vocabular
 **The mixed trunk costs about 2.5% perplexity against FP8/FP8 in exchange for ~11% more speed.** If you want the lower-drift path, `TRUNK=fp8` keeps every trunk linear at FP8 (45.8 tok/s).
 
 **The drafter vocabulary and the head screen don't change the output.** Greedy output was identical token for token on my 5 check prompts with each one on. Over 2,052 audited decode positions, the screen never missed the top token or any token that `min_p 0.005` would keep, and the rescored logits matched the full head exactly. Prefill and requests for logprobs use the full head.
+
+**Adaptive top-k does change the output**, because dropped experts no longer contribute. My functional eval scored 486/488 with it, the same as without it. The KL table above was measured before it; set `TOPK=full` to keep all 10 experts. The GDP kernels and the row skip are exact rewrites of the same math.
 
 **The b12x MoE changes rounding only.** Against CUTLASS on real expert weights it differs by 0.27–0.28% relative L2, the NVFP4 noise level. Greedy output drifts after 12–30 tokens, as it does when MTP is simply switched off. On my 488-question eval (arithmetic with and without reasoning, code run against tests, tool calls, 16K-token needles), the full default setup scores 486/488, against 485/488 before these three changes.
 
@@ -103,11 +120,12 @@ The reference above already uses my NVFP4 experts with 4-bit activations, so the
 | Decode MoE | b12x static kernel for 1–8 tokens with the clamped activation, CUTLASS above that | CUTLASS's grouped GEMM is built for large batches. |
 | Head screen | 2-bit group-64 copy (register-only FP16 dequant, no lookup table), margin 10 nats, cap 512, exact FP8 rescore ([`q2head/`](q2head/)) | The head was a fifth of every decode step. |
 | Sparse attention (DSA) | The fork's Triton sparse-MQA path, FP8 KV (`fp8_ds_mla`) | FlashMLA's SM100 kernels need tcgen05. |
-| Linear attention (GDP) | The fork's non-SM100 FLA/Triton path | |
+| Linear attention (GDP) | The fork's non-SM100 FLA/Triton path with Florian's fused decode and prefill kernels | |
+| Routed expert count | 6–10 per token (90% routing mass), all 10 in layers 0, 1, 27 and the MTP layer | Fewer expert weights read per token. |
 | Vision encoder | `--mm-encoder-attn-backend TORCH_SDPA` | The wheel's FlashAttention has only CUDA 13.2 PTX, so it fails with `cudaErrorUnsupportedPtxVersion` on driver 580. |
 | Weight loading | The NVFP4 expert scales are tagged for the fork's legacy MoE loader | Without that, loading stops with `quant method must be one of [...]`. |
 
-All engine changes are one diff against the fork: [`patches/nemochonk-sm121.diff`](patches/nemochonk-sm121.diff), 11 files, +423 lines. The head screen is a small package in [`q2head/`](q2head/).
+My engine changes are one diff against the fork: [`patches/nemochonk-sm121.diff`](patches/nemochonk-sm121.diff), 11 files, +423 lines. Florian's ported changes, plus my adaptive top-k slot remap and a GDP metadata field his kernels expect, are a second diff applied on top: [`patches/florian-ports.diff`](patches/florian-ports.diff), 17 files. The head screen is a small package in [`q2head/`](q2head/).
 
 ## Install
 
@@ -125,7 +143,7 @@ hf download sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4 --local-dir ~/models/Nem
 
 - installs PyTorch 2.14.0+cu132 and the fork's requirements;
 - installs the aarch64 vLLM wheel pinned by Mistral's model card (`5443de9e`);
-- lays the patched fork sources over the wheel;
+- applies my diff and the Florian port diff to the fork, then lays its sources over the wheel;
 - patches FlashInfer 0.7.6.post1 and prebuilds its fused-MoE module for `sm_121a`;
 - adds the clamped activation to FlashInfer's b12x kernel and compiles the head-screen kernel.
 
@@ -143,6 +161,8 @@ The first `start.sh` builds the 2-bit head screen from the checkpoint into `./st
 | `B12X` | `1` | b12x MoE for decode steps of 1–8 tokens, `0` = CUTLASS everywhere |
 | `MTP` | `1` | draft tokens per step, `0` = off |
 | `DRAFT_VOCAB` | `1` | drafter scores the 32K most used tokens, `0` = full vocabulary |
+| `GDP_FAST` | `1` | Florian's GDP kernels, parser cache and MTP prefill row skip, `0` = fork defaults |
+| `TOPK` | `adaptive` | 6–10 experts per token, `full` = always 10 (exact model routing) |
 | `STATE_DIR` | `./state` | where the head screen is built |
 | `CONTEXT` | `1048576` | |
 | `MEMORY` | `0.80` | vLLM `--gpu-memory-utilization` |
@@ -173,6 +193,7 @@ If your clients were written for Qwen-style servers (`enable_thinking`, `medium`
 
 - [Mistral AI](https://mistral.ai), with NVIDIA, for Mistral 5 Nano and the [NemoChonk vLLM fork](https://github.com/mistral/Mistral5-NemoChonk-Preview) (Apache-2.0).
 - [vLLM](https://github.com/vllm-project/vllm), [FlashInfer](https://github.com/flashinfer-ai/flashinfer) (CUTLASS NVFP4 GEMM and fused MoE), [flash-linear-attention](https://github.com/fla-org/flash-linear-attention), [Triton](https://github.com/triton-lang/triton).
+- [Florian (0x666c6f)](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview) for the GDP decode/prefill kernels, the parser cache, the MTP prefill row skip and the adaptive top-k routing ported here (Apache-2.0). His repo is the best map of what's fast on GB10 for this model.
 - The 2-bit head screen follows the screen-and-rescore idea in [ZackO2o/NemoChonk-Nano-95B-DGXSpark](https://github.com/ZackO2o/NemoChonk-Nano-95B-DGXSpark) (patch 31), reimplemented for vLLM. The reduced-vocab drafter head follows FR-Spec (frequency-ranked speculative sampling).
 - The 8-bit-head and MTP-depth lessons come from my earlier [Qwen3.8 Flash-Next](https://github.com/sojufx/sojufx-Qwen3.8-Flash-Next) and [Qwen4](https://github.com/sojufx/Qwen4-35B-A3B-NVFP4-DGX-Spark-Recipe) recipes.
 
