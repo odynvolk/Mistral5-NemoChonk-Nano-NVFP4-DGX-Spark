@@ -53,7 +53,7 @@ docker run -d --name "$NAME" --restart unless-stopped --gpus all --ipc host \
   "$IMAGE" serve /model --host 0.0.0.0 --port 8000 --served-model-name nemochonk \
   --tokenizer-mode mistral --config-format mistral --load-format mistral \
   --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice \
-  --moe-backend flashinfer_cutlass --dtype bfloat16 --max-num-seqs "$SEQS" \
+  --moe-backend flashinfer_cutlass --dtype bfloat16 --max-num-seqs "$SEQS" --enable-prompt-tokens-details \
   --max-model-len "$CONTEXT" --gpu-memory-utilization "$MEMORY" \
   --mm-encoder-attn-backend TORCH_SDPA "${spec[@]}" "$@"
 echo "started $NAME on 127.0.0.1:$PORT; first start takes ~5-10 minutes (load, JIT, CUDA graphs): docker logs -f $NAME"
