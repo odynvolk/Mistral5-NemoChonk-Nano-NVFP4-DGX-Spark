@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Serves Mistral 5 Nano from my NVFP4-expert checkpoint on one DGX Spark.
-# Defaults = my production setup: mixed NVFP4/FP8 trunk, FP8 output head with 2-bit screen, b12x decode MoE,
+# Defaults = my production setup: NVFP4 trunk, FP8 output head with 2-bit screen, b12x decode MoE,
 # MTP depth 1 with a 32K-vocab drafter head, Florian's GDP kernels and adaptive top-k experts, 1M context, 4 users.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -9,7 +9,7 @@ STATE_DIR=${STATE_DIR:-$PWD/state}   # holds the generated 2-bit head screen (~2
 IMAGE=${IMAGE:-nemochonk-spark:nvfp4}
 NAME=${NAME:-nemochonk}
 PORT=${PORT:-8000}
-TRUNK=${TRUNK:-nvfp4}        # nvfp4 (fastest) | fp8 (closer to the original)
+TRUNK=${TRUNK:-nvfp4}        # nvfp4 (fastest) | mixed (ten blocks stay FP8) | fp8 (closest to the original)
 FP8_HEAD=${FP8_HEAD:-1}      # 1 = 8-bit output head (FP32 logits kept), 0 = BF16 head
 Q2_HEAD=${Q2_HEAD:-1}        # 1 = 2-bit screen + exact FP8 rescore of the head when decoding (needs FP8_HEAD=1)
 B12X=${B12X:-1}              # 1 = b12x MoE kernel for decode steps of 1-8 tokens
@@ -22,6 +22,13 @@ MEMORY=${MEMORY:-0.80}
 SEQS=${SEQS:-4}
 q2_file="$STATE_DIR/q2-head-g64-v1.pt"
 extra=(-e NEMO_B12X_DECODE="$B12X")
+case $TRUNK in   # the list says which trunk linears run in NVFP4; mounted so changing it needs no rebuild
+  nvfp4) fp4_list=fp4-modules.json ;;
+  mixed) fp4_list=fp4-modules-mixed.json; TRUNK=nvfp4 ;;
+  fp8)   fp4_list= ;;
+  *) echo "TRUNK must be nvfp4, mixed or fp8" >&2; exit 1 ;;
+esac
+if [[ -n $fp4_list ]]; then extra+=(-v "$PWD/tuning/$fp4_list:/tuning/fp4-modules.json:ro"); fi
 if [[ $Q2_HEAD == 1 && $FP8_HEAD == 1 ]]; then
   if [[ ! -s $q2_file ]]; then
     echo "building the 2-bit head screen in $STATE_DIR (one time, ~1-2 minutes)"
