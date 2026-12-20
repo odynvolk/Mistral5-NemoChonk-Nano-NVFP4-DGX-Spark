@@ -1,9 +1,9 @@
-# Mistral 5 Nano (NemoChonk 95B-A7B) NVFP4 on One DGX Spark: 71 tok/s single, 165 tok/s at 4, 1M context
+# Mistral 5 Nano (NemoChonk 95B-A7B) NVFP4 on One DGX Spark: 76 tok/s single, 170 tok/s at 4, 1M context
 
 This is my production setup for [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark (GB10, sm_121). It uses my NVFP4 checkpoint [sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4](https://huggingface.co/sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4) and Mistral's vLLM fork with my patches for sm_121:
 
 - The routed experts run on FlashInfer's native FP4 kernels.
-- Most of the BF16 trunk is quantized to NVFP4 or FP8 at load.
+- The BF16 trunk is quantized to NVFP4 at load. Only the output head, the MTP layer and the sparse-attention indexer are FP8.
 - The output head is 8-bit and still returns FP32 logits. When decoding, a 2-bit copy screens the vocabulary first and the 8-bit head rescores only the candidates exactly.
 - Decode steps of 1–8 tokens run the experts on FlashInfer's b12x kernel.
 - The built-in MTP drafter runs at depth 1 and scores only the 32K most used tokens.
@@ -37,11 +37,12 @@ Decode tok/s on one DGX Spark. Prompts: "write a CLI task manager with tests" (c
 | + 2-bit head screen | 1 | 59.9 / 60.7 | 139.4 / 134.6 |
 | + Florian's GDP kernels | 1 | 63.0 / 63.5 | 154.8 / 146.1 |
 | + MTP prefill row skip | 1 | 63.4 / 63.8 | 150.0 / 146.0 |
-| **+ adaptive top-k experts (default)** | **1** | **70.8 / 66.3** | **164.7 / 160.1** |
+| + adaptive top-k experts | 1 | 70.8 / 66.3 | 164.7 / 160.1 |
+| **+ last ten blocks to NVFP4 (default)** | **1** | **76.1 / 73.3** | **170.3 / 165.1** |
 
-The "+ 32K-vocab drafter head" to "+ 2-bit head screen" rows were measured on 18 December 2026, each against a fresh run of the row above. The last three rows were measured on 19 December 2026 against a same-session baseline of 60.9 / 58.7 and 138.5 / 136.1. Run-to-run noise is about ±2%.
+The "+ 32K-vocab drafter head" to "+ 2-bit head screen" rows were measured on 18 December 2026, each against a fresh run of the row above. The next three rows were measured on 19 December 2026 against a same-session baseline of 60.9 / 58.7 and 138.5 / 136.1. The last row was measured on 20 December 2026 against a same-day baseline of 71.1 / 66.8 and 163.7 / 162.1. Run-to-run noise is about ±2% at one user, and up to ±4% at 4 users.
 
-**Prefill** (cold, one request): 4,023 tok/s on a 24K-token prompt with the defaults, up from 3,348 tok/s before the GDP kernels.
+**Prefill** (cold, one request): about 4,140 tok/s on a 24K-token prompt with the defaults, up from 3,348 tok/s before the GDP kernels.
 
 Raw results are in [`results/`](results/).
 
@@ -83,6 +84,17 @@ The trunk GEMMs already ran at ~82% of bandwidth, and faster small-batch kernels
 
 His 3-bit experts (L6) need the Humming kernels, which this setup doesn't use. His sparse W2 read (L7) didn't pay here: only about half of my NVFP4 expert activations are exactly zero, against 88% in his measurements, and my port gave wrong answers, so I dropped it.
 
+**Moving the last ten blocks to NVFP4 gave another 7–10% at one user.** I had kept ten blocks in FP8: the first and last two, plus the six with the highest NVFP4 weight error (2, 12, 13, 17, 25, 27). But every block scores between 0.0949 and 0.0959, so that ranking was close to noise. Trunk weights are read once per step however many users there are, so cutting them helps most at one user:
+
+| | One user, code / prose | 4 users, code / prose | 24K prefill |
+| --- | ---: | ---: | ---: |
+| Ten blocks in FP8 (`TRUNK=mixed`) | 71.1 / 66.8 | 163.7 / 162.1 | 4,049 |
+| All in NVFP4 (default) | 76.1 / 73.3 | 170.3 / 165.1 | ~4,140 |
+
+By tensor size I estimate this removes about 0.42 GB of the roughly 4.2 GB read per decode step. MTP acceptance slipped from 63% to about 61%, and the speeds above include that.
+
+I also tried keeping the expert router in BF16 instead of FP32. Its logits never matched the FP32 router exactly, so I dropped it.
+
 ## Quality
 
 The checks below use teacher-forced logits over the full 262,144-token vocabulary, on 2,048 held-out positions (4 technical prose excerpts and 4 code excerpts). KL is forward KL from the BF16-trunk reference, in nats per token.
@@ -92,15 +104,22 @@ The checks below use teacher-forced logits over the full 262,144-token vocabular
 | BF16 / BF16 | 4.1409 | 0 |
 | FP8 / BF16 | 4.1875 | 0.0285 |
 | FP8 / FP8 | 4.1970 | 0.0290 |
-| **Mixed NVFP4/FP8 / FP8 (default)** | **4.3037** | **0.0659** |
+| Mixed NVFP4/FP8 / FP8 | 4.3037 | 0.0659 |
 
-**The mixed trunk costs about 2.5% perplexity against FP8/FP8 in exchange for ~11% more speed.** If you want the lower-drift path, `TRUNK=fp8` keeps every trunk linear at FP8 (45.8 tok/s).
+The rows above were measured on 17 December, before the later speedups. The same check on 20 December, with all of them on:
+
+| Trunk / head | Perplexity | KL vs BF16 |
+| --- | ---: | ---: |
+| Mixed NVFP4/FP8 / FP8 (`TRUNK=mixed`) | 4.3597 | 0.0706 |
+| **NVFP4 / FP8 (default)** | **4.3477** | **0.0888** |
+
+**The all-NVFP4 trunk drifts further from BF16: KL rises by about a quarter, while perplexity stays the same.** On my 488-question eval it scores 485, against 486 with the mixed trunk; the one new miss is an arithmetic question. My four nested and multi-argument tool-call tests gave the same calls as before. For less drift, use `TRUNK=mixed` (the previous default), or `TRUNK=fp8` to keep every trunk linear at FP8.
 
 **The drafter vocabulary and the head screen don't change the output.** Greedy output was identical token for token on my 5 check prompts with each one on. Over 2,052 audited decode positions, the screen never missed the top token or any token that `min_p 0.005` would keep, and the rescored logits matched the full head exactly. Prefill and requests for logprobs use the full head.
 
-**Adaptive top-k does change the output**, because dropped experts no longer contribute. My functional eval scored 486/488 with it, the same as without it. The KL table above was measured before it; set `TOPK=full` to keep all 10 experts. The GDP kernels and the row skip are exact rewrites of the same math.
+**Adaptive top-k does change the output**, because dropped experts no longer contribute. My functional eval scored 486/488 with it, the same as without it. Set `TOPK=full` to keep all 10 experts. The GDP kernels and the row skip are exact rewrites of the same math.
 
-**The b12x MoE changes rounding only.** Against CUTLASS on real expert weights it differs by 0.27–0.28% relative L2, the NVFP4 noise level. Greedy output drifts after 12–30 tokens, as it does when MTP is simply switched off. On my 488-question eval (arithmetic with and without reasoning, code run against tests, tool calls, 16K-token needles), the full default setup scores 486/488, against 485/488 before these three changes.
+**The b12x MoE changes rounding only.** Against CUTLASS on real expert weights it differs by 0.27–0.28% relative L2, the NVFP4 noise level. Greedy output drifts after 12–30 tokens, as it does when MTP is simply switched off. On my 488-question eval (arithmetic with and without reasoning, code run against tests, tool calls, 16K-token needles), the setup with the drafter vocabulary, b12x and the head screen scored 486/488, against 485/488 before those three changes.
 
 The reference above already uses my NVFP4 experts with 4-bit activations, so these numbers measure the trunk and head changes only, not the distance to Mistral's stock MXFP4 path.
 
@@ -114,7 +133,7 @@ The reference above already uses my NVFP4 experts with 4-bit activations, so the
 | --- | --- | --- |
 | Routed experts | My NVFP4 repack, FlashInfer CUTLASS NVFP4 fused MoE (W4A4) built for `sm_121a` | The fork's MXFP4 paths are SM100 CuTe-DSL or Hopper Humming. GB10 has native FP4. |
 | Expert activation | Mistral's clamped squared ReLU, `relu(L·tanh(x/L))²`, added to FlashInfer's SM12x NVFP4 path ([`scripts/patch-flashinfer.py`](scripts/patch-flashinfer.py)) | FlashInfer only had it for SM10x. Plain ReLU² would change the model. |
-| Trunk linears | 152 projections in NVFP4 W4A4 (FlashInfer CUTLASS), the rest FP8 per-channel (CUTLASS), quantized at load from the BF16 checkpoint | Blocks 0, 1, 2, 12, 13, 17, 25, 27, 38, 39 and the sparse-attention indexer stay FP8. They are the first and last two blocks plus the six with the highest NVFP4 weight error. Activation scales: [`tuning/fp4-modules.json`](tuning/fp4-modules.json). |
+| Trunk linears | 200 projections in NVFP4 W4A4 (FlashInfer CUTLASS), quantized at load from the BF16 checkpoint | The sparse-attention indexer stays FP8 per-channel (CUTLASS). Activation scales: [`tuning/fp4-modules.json`](tuning/fp4-modules.json). The previous 152-projection list, with ten blocks in FP8, is [`tuning/fp4-modules-mixed.json`](tuning/fp4-modules-mixed.json). |
 | Output head | FP8 per-channel. The GEMM outputs BF16, which is cast to FP32 before the logits processor. | The model uses FP32 logits (`unemb_logits_in_fp32`), and vLLM refused any quantized head with a different head dtype. |
 | MTP | Depth 1. The drafter's linears are FP8; its head is a 32,768-row slice of the FP8 head ([`tuning/draft-vocab-32768.json`](tuning/draft-vocab-32768.json)). | A separate low-bit draft head hit the same CUDA 13.2 PTX problem in Marlin. Slicing needs no new kernel. |
 | Decode MoE | b12x static kernel for 1–8 tokens with the clamped activation, CUTLASS above that | CUTLASS's grouped GEMM is built for large batches. |
@@ -139,6 +158,8 @@ hf download sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4 --local-dir ~/models/Nem
 ./start.sh      # port 8000 on localhost, model name "nemochonk"
 ```
 
+Updating from an earlier version of this recipe? `git pull`, remove the old container and run `./start.sh`. The all-NVFP4 trunk needs no rebuild.
+
 `build.sh` starts from the public `lmsysorg/sglang` arm64 image, pinned by digest, for its CUDA 13.0 toolkit and Python environment. On top of it, it:
 
 - installs PyTorch 2.14.0+cu132 and the fork's requirements;
@@ -155,7 +176,7 @@ The first `start.sh` builds the 2-bit head screen from the checkpoint into `./st
 
 | Variable | Default | |
 | --- | --- | --- |
-| `TRUNK` | `nvfp4` | `fp8` = every trunk linear FP8 (slower, closer to the original) |
+| `TRUNK` | `nvfp4` | `mixed` = ten blocks stay FP8 (about 7–9% slower at one user, less drift), `fp8` = every trunk linear FP8 (slowest, closest to the original) |
 | `FP8_HEAD` | `1` | `0` = BF16 head |
 | `Q2_HEAD` | `1` | 2-bit head screen when decoding (needs `FP8_HEAD=1`), `0` = full head every step |
 | `B12X` | `1` | b12x MoE for decode steps of 1–8 tokens, `0` = CUTLASS everywhere |
