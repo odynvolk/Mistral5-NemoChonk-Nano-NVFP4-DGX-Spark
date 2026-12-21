@@ -6,7 +6,8 @@ This is my production setup for [Mistral 5 Nano Preview](https://huggingface.co/
 - The BF16 trunk is quantized to NVFP4 at load. Only the output head, the MTP layer and the sparse-attention indexer are FP8.
 - The output head is 8-bit and still returns FP32 logits. When decoding, a 2-bit copy screens the vocabulary first and the 8-bit head rescores only the candidates exactly.
 - Decode steps of 1–8 tokens run the experts on FlashInfer's b12x kernel.
-- The built-in MTP drafter runs at depth 1 and scores only the 32K most used tokens.
+- The built-in MTP drafter runs at depth 1, scores only the 32K most used tokens and samples its guess.
+- FlashInfer's autotuner times its kernel variants at the first start and keeps the fastest.
 - The linear-attention (GDP) layers use [Florian's](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview) fused decode and prefill kernels.
 - Each token uses 6 to 10 experts instead of always 10: it keeps the fewest that cover 90% of its routing weight (Florian's adaptive top-k).
 
@@ -93,6 +94,24 @@ His 3-bit experts (L6) need the Humming kernels, which this setup doesn't use. H
 
 By tensor size I estimate this removes about 0.42 GB of the roughly 4.2 GB read per decode step. MTP acceptance slipped from 63% to about 61%, and the speeds above include that.
 
+**Autotune and sampled drafts add a few percent more** (21 December 2026, mean of two runs each, tok/s):
+
+| | Temp | One user, code / prose | 4 users, code / prose |
+| --- | ---: | ---: | ---: |
+| Before | 0 | 75.0 / 72.5 | 173.4 / 170.1 |
+| + autotune | 0 | 75.7 / 74.8 | 177.2 / 173.3 |
+| **+ sampled drafts (default)** | 0 | 79.2 / 74.7 | 174.9 / 170.5 |
+| Before | 0.6 | 64.6 / 64.6 | 162.8 / 157.8 |
+| + autotune | 0.6 | 68.5 / 64.5 | 162.2 / 160.9 |
+| **+ sampled drafts (default)** | 0.6 | 67.7 / 67.0 | 168.8 / 165.7 |
+
+These gains are close to the noise: single runs of the same setup differed by up to about 9%, and a later single run of the default at temp 0.6 gave 70.0 / 68.3 and 166.3 / 161.1. I used different prompts from the main speed table, so the headline numbers stay as they were. Raw runs: [`results/bench-autotune-probabilistic.jsonl`](results/bench-autotune-probabilistic.jsonl).
+
+- **Autotune.** Mistral's fork turns FlashInfer's autotuner off for this model, because tuned MoE kernels can deadlock when the experts run beside other work on part of the GPU. This setup doesn't use that mode, and I saw no hangs. It matters more now that all 200 trunk linears run on FlashInfer's FP4 kernels.
+- **Sampled drafts.** By default vLLM's drafter always proposes its top token. Sampling the proposal from the drafter's own distribution raised acceptance at temp 0.6 from 57% to 61%. At temp 0 both draft the same way, and greedy drafting was 1–2% faster at 4 users, so use `DRAFT_SAMPLING=greedy` if you only run at 0. I haven't measured Mistral's recommended temp 1.0.
+
+The idea to try both came from [myllmbox's two-Spark recipe](https://github.com/myllmbox/NemoChonk-Nano-95B-A7B-cluster-recipe).
+
 I also tried keeping the expert router in BF16 instead of FP32. Its logits never matched the FP32 router exactly, so I dropped it.
 
 ## Quality
@@ -116,6 +135,8 @@ The rows above were measured on 17 December, before the later speedups. The same
 **The all-NVFP4 trunk drifts further from BF16: KL rises by about a quarter, while perplexity stays the same.** On my 488-question eval it scores 485, against 486 with the mixed trunk; the one new miss is an arithmetic question. My four nested and multi-argument tool-call tests gave the same calls as before. For less drift, use `TRUNK=mixed` (the previous default), or `TRUNK=fp8` to keep every trunk linear at FP8.
 
 **The drafter vocabulary and the head screen don't change the output.** Greedy output was identical token for token on my 5 check prompts with each one on. Over 2,052 audited decode positions, the screen never missed the top token or any token that `min_p 0.005` would keep, and the rescored logits matched the full head exactly. Prefill and requests for logprobs use the full head.
+
+**Sampled drafts don't skew the output.** Rejection sampling corrects for the drafter. I checked the sampler with synthetic logits at temp 0.3 and 0.6, including tokens the reduced drafter vocabulary can't propose: over 65,536 draws the output matched the target distribution within sampling noise. I haven't compared live sampled text with it on and off. With autotune and sampled drafts on, my eval scores 487/488 (it runs at temp 0), against 486 the same day without them.
 
 **Adaptive top-k does change the output**, because dropped experts no longer contribute. My functional eval scored 486/488 with it, the same as without it. Set `TOPK=full` to keep all 10 experts. The GDP kernels and the row skip are exact rewrites of the same math.
 
@@ -158,7 +179,7 @@ hf download sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4 --local-dir ~/models/Nem
 ./start.sh      # port 8000 on localhost, model name "nemochonk"
 ```
 
-Updating from an earlier version of this recipe? `git pull`, remove the old container and run `./start.sh`. The all-NVFP4 trunk needs no rebuild.
+Updating from an earlier version of this recipe? `git pull`, remove the old container and run `./start.sh`. The all-NVFP4 trunk, autotune and sampled drafts need no rebuild.
 
 `build.sh` starts from the public `lmsysorg/sglang` arm64 image, pinned by digest, for its CUDA 13.0 toolkit and Python environment. On top of it, it:
 
@@ -168,7 +189,7 @@ Updating from an earlier version of this recipe? `git pull`, remove the old cont
 - patches FlashInfer 0.7.6.post1 and prebuilds its fused-MoE module for `sm_121a`;
 - adds the clamped activation to FlashInfer's b12x kernel and compiles the head-screen kernel.
 
-The first `start.sh` builds the 2-bit head screen from the checkpoint into `./state` (once, about a minute). The first server start then takes about 5–10 minutes: about 40 s to load weights, plus JIT and CUDA graph capture. The weights take about 59 GiB. At `MEMORY=0.80`, the KV pool holds about 6.1M tokens, which is about six full 1M-token requests.
+The first `start.sh` builds the 2-bit head screen from the checkpoint into `./state` (once, about a minute). The first server start then takes about 5–10 minutes: about 40 s to load weights, plus JIT, about a minute of autotuning and CUDA graph capture. The tuning results are saved in `./state/autotune` and reused on later starts. The weights take about 59 GiB. At `MEMORY=0.80`, the KV pool holds about 6.1M tokens, which is about six full 1M-token requests.
 
 `start.sh` sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. Without it, long prompts fragment PyTorch's allocator: in my test one 96K-token prompt left about 17 GB of unified memory held outside the `MEMORY` budget until restart. With it, the same prompt adds about 0.5 GB, and prefill and decode speed are unchanged.
 
@@ -182,9 +203,11 @@ The first `start.sh` builds the 2-bit head screen from the checkpoint into `./st
 | `B12X` | `1` | b12x MoE for decode steps of 1–8 tokens, `0` = CUTLASS everywhere |
 | `MTP` | `1` | draft tokens per step, `0` = off |
 | `DRAFT_VOCAB` | `1` | drafter scores the 32K most used tokens, `0` = full vocabulary |
+| `DRAFT_SAMPLING` | `probabilistic` | the drafter samples its token, `greedy` = always its top token |
+| `AUTOTUNE` | `1` | time FlashInfer's kernel variants once and keep the fastest, `0` = the fork's fixed choices |
 | `GDP_FAST` | `1` | Florian's GDP kernels, parser cache and MTP prefill row skip, `0` = fork defaults |
 | `TOPK` | `adaptive` | 6–10 experts per token, `full` = always 10 (exact model routing) |
-| `STATE_DIR` | `./state` | where the head screen is built |
+| `STATE_DIR` | `./state` | where the head screen and autotune results are kept |
 | `CONTEXT` | `1048576` | |
 | `MEMORY` | `0.80` | vLLM `--gpu-memory-utilization` |
 | `SEQS` | `4` | concurrent requests |
@@ -223,6 +246,7 @@ If your clients were written for Qwen-style servers (`enable_thinking`, `medium`
 - [Mistral AI](https://mistral.ai), with NVIDIA, for Mistral 5 Nano and the [NemoChonk vLLM fork](https://github.com/mistral/Mistral5-NemoChonk-Preview) (Apache-2.0).
 - [vLLM](https://github.com/vllm-project/vllm), [FlashInfer](https://github.com/flashinfer-ai/flashinfer) (CUTLASS NVFP4 GEMM and fused MoE), [flash-linear-attention](https://github.com/fla-org/flash-linear-attention), [Triton](https://github.com/triton-lang/triton).
 - [Florian (0x666c6f)](https://github.com/0x666c6f/Mistral5-NemoChonk-Preview) for the GDP decode/prefill kernels, the parser cache, the MTP prefill row skip and the adaptive top-k routing ported here (Apache-2.0). His repo is the best map of what's fast on GB10 for this model.
+- [myllmbox](https://github.com/myllmbox/NemoChonk-Nano-95B-A7B-cluster-recipe) for running this model with FlashInfer autotune and probabilistic drafting, which is where I got the idea.
 - The 2-bit head screen follows the screen-and-rescore idea in [ZackO2o/NemoChonk-Nano-95B-DGXSpark](https://github.com/ZackO2o/NemoChonk-Nano-95B-DGXSpark) (patch 31), reimplemented for vLLM. The reduced-vocab drafter head follows FR-Spec (frequency-ranked speculative sampling).
 - The 8-bit-head and MTP-depth lessons come from my earlier [Qwen3.8 Flash-Next](https://github.com/sojufx/sojufx-Qwen3.8-Flash-Next) and [Qwen4](https://github.com/sojufx/Qwen4-35B-A3B-NVFP4-DGX-Spark-Recipe) recipes.
 
