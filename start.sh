@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Serves Mistral 5 Nano from my NVFP4-expert checkpoint on one DGX Spark.
 # Defaults = my production setup: NVFP4 trunk, FP8 output head with 2-bit screen, b12x decode MoE,
-# MTP depth 1 with a 32K-vocab drafter head, Florian's GDP kernels and adaptive top-k experts, 1M context, 4 users.
+# FlashInfer autotune, MTP depth 1 with a 32K-vocab drafter head and sampled drafts, Florian's GDP kernels and adaptive top-k experts, 1M context, 4 users.
 set -euo pipefail
 cd "$(dirname "$0")"
 MODEL_DIR=${MODEL_DIR:-$HOME/models/NemoChonk-Nano-95B-A7B-Preview-NVFP4}
-STATE_DIR=${STATE_DIR:-$PWD/state}   # holds the generated 2-bit head screen (~250 MB)
+STATE_DIR=${STATE_DIR:-$PWD/state}   # holds the generated 2-bit head screen (~250 MB) and the autotune results
 IMAGE=${IMAGE:-nemochonk-spark:nvfp4}
 NAME=${NAME:-nemochonk}
 PORT=${PORT:-8000}
@@ -15,6 +15,8 @@ Q2_HEAD=${Q2_HEAD:-1}        # 1 = 2-bit screen + exact FP8 rescore of the head 
 B12X=${B12X:-1}              # 1 = b12x MoE kernel for decode steps of 1-8 tokens
 MTP=${MTP:-1}                # draft tokens per step; 1 is fastest on GB10, 0 = off
 DRAFT_VOCAB=${DRAFT_VOCAB:-1} # 1 = drafter scores only the 32K most used tokens (output unchanged)
+DRAFT_SAMPLING=${DRAFT_SAMPLING:-probabilistic} # probabilistic = sample the draft token, greedy = always its top token
+AUTOTUNE=${AUTOTUNE:-1}      # 1 = time FlashInfer's kernel variants at first start and keep the fastest
 GDP_FAST=${GDP_FAST:-1}      # 1 = Florian's fused GDP decode/prefill kernels, parser cache, MTP prefill row skip
 TOPK=${TOPK:-adaptive}       # adaptive = 6-10 experts per token (90% of routing weight), full = always 10
 CONTEXT=${CONTEXT:-1048576}
@@ -48,9 +50,19 @@ if [[ $TOPK == adaptive ]]; then
   extra+=(-e VLLM_ML5_MOE_ADAPTIVE_TOPK=1 -e VLLM_ML5_MOE_TOPK_MIN=6 -e VLLM_ML5_MOE_TOPK_CUM_MASS=0.90
           -e VLLM_ML5_MOE_ADAPTIVE_EXCLUDE_LAYERS=0,1,27)
 fi
+tune=()
+if [[ $AUTOTUNE == 1 ]]; then   # results are saved, so restarts reuse the same choices
+  mkdir -p "$STATE_DIR/autotune"
+  extra+=(-v "$STATE_DIR/autotune:/autotune-cache" -e VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/autotune-cache)
+  tune=(--enable-flashinfer-autotune)
+fi
+case $DRAFT_SAMPLING in
+  probabilistic|greedy) ;;
+  *) echo "DRAFT_SAMPLING must be probabilistic or greedy" >&2; exit 1 ;;
+esac
 spec=()
 if [[ $MTP != 0 ]]; then
-  spec=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP}")
+  spec=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP,\"draft_sample_method\":\"$DRAFT_SAMPLING\"}")
   if [[ $DRAFT_VOCAB == 1 ]]; then extra+=(-e NEMO_DRAFT_VOCAB=/tuning/draft-vocab-32768.json); fi
 fi
 docker run -d --name "$NAME" --restart unless-stopped --gpus all --ipc host \
@@ -62,5 +74,5 @@ docker run -d --name "$NAME" --restart unless-stopped --gpus all --ipc host \
   --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice \
   --moe-backend flashinfer_cutlass --dtype bfloat16 --max-num-seqs "$SEQS" --enable-prompt-tokens-details \
   --max-model-len "$CONTEXT" --gpu-memory-utilization "$MEMORY" \
-  --mm-encoder-attn-backend TORCH_SDPA "${spec[@]}" "$@"
+  --mm-encoder-attn-backend TORCH_SDPA "${tune[@]}" "${spec[@]}" "$@"
 echo "started $NAME on 127.0.0.1:$PORT; first start takes ~5-10 minutes (load, JIT, CUDA graphs): docker logs -f $NAME"
