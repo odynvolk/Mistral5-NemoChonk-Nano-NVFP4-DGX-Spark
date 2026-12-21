@@ -1,4 +1,4 @@
-# Mistral 5 Nano (NemoChonk 95B-A7B) NVFP4 on One DGX Spark: 76 tok/s single, 170 tok/s at 4, 1M context
+# Mistral 5 Nano (NemoChonk 95B-A7B) NVFP4 on One DGX Spark: 77 tok/s single, 173 tok/s at 4, 1M context
 
 This is my production setup for [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark (GB10, sm_121). It uses my NVFP4 checkpoint [sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4](https://huggingface.co/sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4) and Mistral's vLLM fork with my patches for sm_121:
 
@@ -39,9 +39,10 @@ Decode tok/s on one DGX Spark. Prompts: "write a CLI task manager with tests" (c
 | + Florian's GDP kernels | 1 | 63.0 / 63.5 | 154.8 / 146.1 |
 | + MTP prefill row skip | 1 | 63.4 / 63.8 | 150.0 / 146.0 |
 | + adaptive top-k experts | 1 | 70.8 / 66.3 | 164.7 / 160.1 |
-| **+ last ten blocks to NVFP4 (default)** | **1** | **76.1 / 73.3** | **170.3 / 165.1** |
+| + last ten blocks to NVFP4 | 1 | 76.1 / 73.3 | 170.3 / 165.1 |
+| **+ autotune and sampled drafts (default)** | **1** | **77.1 / 75.0** | **173.2 / 169.8** |
 
-The "+ 32K-vocab drafter head" to "+ 2-bit head screen" rows were measured on 18 December 2026, each against a fresh run of the row above. The next three rows were measured on 19 December 2026 against a same-session baseline of 60.9 / 58.7 and 138.5 / 136.1. The last row was measured on 20 December 2026 against a same-day baseline of 71.1 / 66.8 and 163.7 / 162.1. Run-to-run noise is about ±2% at one user, and up to ±4% at 4 users.
+The "+ 32K-vocab drafter head" to "+ 2-bit head screen" rows were measured on 18 December 2026, each against a fresh run of the row above. The next three rows were measured on 19 December 2026 against a same-session baseline of 60.9 / 58.7 and 138.5 / 136.1. The "+ last ten blocks" row was measured on 20 December 2026 against a same-day baseline of 71.1 / 66.8 and 163.7 / 162.1. The last row is the mean of three runs on 21 December 2026 on my live server while it was idle ([raw](results/bench-default-20261221.jsonl)), without a fresh baseline; the same-day comparison is [below](#autotune-and-sampled-drafts). Run-to-run noise is about ±2% at one user, and up to ±4% at 4 users.
 
 **Prefill** (cold, one request): about 4,140 tok/s on a 24K-token prompt with the defaults, up from 3,348 tok/s before the GDP kernels.
 
@@ -94,7 +95,11 @@ His 3-bit experts (L6) need the Humming kernels, which this setup doesn't use. H
 
 By tensor size I estimate this removes about 0.42 GB of the roughly 4.2 GB read per decode step. MTP acceptance slipped from 63% to about 61%, and the speeds above include that.
 
-**Autotune and sampled drafts add a few percent more** (21 December 2026, mean of two runs each, tok/s):
+I also tried keeping the expert router in BF16 instead of FP32. Its logits never matched the FP32 router exactly, so I dropped it.
+
+### Autotune and sampled drafts
+
+**Together they add a few percent more** (21 December 2026, mean of two runs each, tok/s):
 
 | | Temp | One user, code / prose | 4 users, code / prose |
 | --- | ---: | ---: | ---: |
@@ -105,14 +110,12 @@ By tensor size I estimate this removes about 0.42 GB of the roughly 4.2 GB read 
 | + autotune | 0.6 | 68.5 / 64.5 | 162.2 / 160.9 |
 | **+ sampled drafts (default)** | 0.6 | 67.7 / 67.0 | 168.8 / 165.7 |
 
-These gains are close to the noise: single runs of the same setup differed by up to about 9%, and a later single run of the default at temp 0.6 gave 70.0 / 68.3 and 166.3 / 161.1. I used different prompts from the main speed table, so the headline numbers stay as they were. Raw runs: [`results/bench-autotune-probabilistic.jsonl`](results/bench-autotune-probabilistic.jsonl).
+These gains are close to the noise: single runs of the same setup differed by up to about 9%, and a later single run of the default at temp 0.6 gave 70.0 / 68.3 and 166.3 / 161.1. These runs use different prompts from the main speed table, so compare them only with each other. Raw runs: [`results/bench-autotune-probabilistic.jsonl`](results/bench-autotune-probabilistic.jsonl).
 
 - **Autotune.** Mistral's fork turns FlashInfer's autotuner off for this model, because tuned MoE kernels can deadlock when the experts run beside other work on part of the GPU. This setup doesn't use that mode, and I saw no hangs. It matters more now that all 200 trunk linears run on FlashInfer's FP4 kernels.
 - **Sampled drafts.** By default vLLM's drafter always proposes its top token. Sampling the proposal from the drafter's own distribution raised acceptance at temp 0.6 from 57% to 61%. At temp 0 both draft the same way, and greedy drafting was 1–2% faster at 4 users, so use `DRAFT_SAMPLING=greedy` if you only run at 0. I haven't measured Mistral's recommended temp 1.0.
 
 The idea to try both came from [myllmbox's two-Spark recipe](https://github.com/myllmbox/NemoChonk-Nano-95B-A7B-cluster-recipe).
-
-I also tried keeping the expert router in BF16 instead of FP32. Its logits never matched the FP32 router exactly, so I dropped it.
 
 ## Quality
 
