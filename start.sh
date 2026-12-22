@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Serves Mistral 5 Nano from my NVFP4-expert checkpoint on one DGX Spark.
-# Defaults = my production setup: NVFP4 trunk, FP8 output head with 2-bit screen, b12x decode MoE,
+# Defaults = my production setup: 2.25-bit experts when decoding, NVFP4 trunk, FP8 output head with 2-bit screen, b12x decode MoE,
 # FlashInfer autotune, MTP depth 1 with a 32K-vocab drafter head and sampled drafts, Florian's GDP kernels and adaptive top-k experts, 1M context, 4 users.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -9,6 +9,8 @@ STATE_DIR=${STATE_DIR:-$PWD/state}   # holds the generated 2-bit head screen (~2
 IMAGE=${IMAGE:-nemochonk-spark:nvfp4}
 NAME=${NAME:-nemochonk}
 PORT=${PORT:-8000}
+EXPERTS=${EXPERTS:-2.25}     # 2.25 = andginja's 2.25-bit experts for decode steps of 1-8 tokens (prompts stay 4-bit) | 4 = 4-bit everywhere
+W225_FILE=${W225_FILE:-$HOME/models/moe_wht64_ldlq_225.bin}   # only read with EXPERTS=2.25
 TRUNK=${TRUNK:-nvfp4}        # nvfp4 (fastest) | mixed (ten blocks stay FP8) | fp8 (closest to the original)
 FP8_HEAD=${FP8_HEAD:-1}      # 1 = 8-bit output head (FP32 logits kept), 0 = BF16 head
 Q2_HEAD=${Q2_HEAD:-1}        # 1 = 2-bit screen + exact FP8 rescore of the head when decoding (needs FP8_HEAD=1)
@@ -20,10 +22,21 @@ AUTOTUNE=${AUTOTUNE:-1}      # 1 = time FlashInfer's kernel variants at first st
 GDP_FAST=${GDP_FAST:-1}      # 1 = Florian's fused GDP decode/prefill kernels, parser cache, MTP prefill row skip
 TOPK=${TOPK:-adaptive}       # adaptive = 6-10 experts per token (90% of routing weight), full = always 10
 CONTEXT=${CONTEXT:-1048576}
-MEMORY=${MEMORY:-0.80}
 SEQS=${SEQS:-4}
 q2_file="$STATE_DIR/q2-head-g64-v1.pt"
 extra=(-e NEMO_B12X_DECODE="$B12X")
+case $EXPERTS in   # 2.25 keeps both copies of the experts in memory, so vLLM gets a smaller share
+  2.25)
+    if [[ ! -s $W225_FILE ]]; then
+      echo "missing $W225_FILE (25 GB). Download it, or run EXPERTS=4 ./start.sh:" >&2
+      echo "  hf download andginja/Mistral-5-Nano-95B-A7B-WHT64-LDLQ-2.25bpw moe_wht64_ldlq_225.bin --local-dir ~/models" >&2
+      exit 1
+    fi
+    MEMORY=${MEMORY:-0.76}
+    extra+=(-v "$W225_FILE:/w225/experts-225.bin:ro" -e NEMO_W225=/w225/experts-225.bin) ;;
+  4) MEMORY=${MEMORY:-0.80} ;;
+  *) echo "EXPERTS must be 2.25 or 4" >&2; exit 1 ;;
+esac
 case $TRUNK in   # the list says which trunk linears run in NVFP4; mounted so changing it needs no rebuild
   nvfp4) fp4_list=fp4-modules.json ;;
   mixed) fp4_list=fp4-modules-mixed.json; TRUNK=nvfp4 ;;
@@ -65,7 +78,7 @@ if [[ $MTP != 0 ]]; then
   spec=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$MTP,\"draft_sample_method\":\"$DRAFT_SAMPLING\"}")
   if [[ $DRAFT_VOCAB == 1 ]]; then extra+=(-e NEMO_DRAFT_VOCAB=/tuning/draft-vocab-32768.json); fi
 fi
-docker run -d --name "$NAME" --restart unless-stopped --gpus all --ipc host \
+docker run -d --name "$NAME" --restart unless-stopped --gpus all --ipc host --oom-score-adj 900 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e NEMO_TRUNK="$TRUNK" -e NEMO_FP8_HEAD="$FP8_HEAD" -e NEMO_CALIBRATE=0 "${extra[@]}" \
   -p "127.0.0.1:$PORT:8000" -v "$MODEL_DIR:/model:ro" \
