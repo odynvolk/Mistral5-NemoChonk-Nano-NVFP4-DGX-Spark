@@ -29,6 +29,16 @@ RUN dest="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/
  && mkdir -p "$dest" && cp /tmp/q2head/*.py "$dest/" \
  && "$CUDA_HOME/bin/nvcc" -O3 -std=c++17 -arch=sm_121a -shared -Xcompiler -fPIC /tmp/q2head/screen.cu -o "$dest/screen.so" \
  && rm -rf /tmp/q2head
+# 2.25-bit expert kernels for decode, from andginja's spark.cu (MIT), pinned by commit. The weights are a separate download.
+ARG SPARK_CU=b4737c7ad3d8869e161af2c52c21572cb661f121
+COPY w225 /tmp/w225
+RUN dest="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/nemo_w225" \
+ && mkdir -p "$dest" && cp /tmp/w225/__init__.py "$dest/" \
+ && curl -fsSL "https://github.com/andginja/spark.cu/archive/${SPARK_CU}.tar.gz" | tar -xz -C /tmp/w225 --strip-components=1 \
+ && cp /tmp/w225/LICENSE "$dest/LICENSE.spark.cu" \
+ && "$CUDA_HOME/bin/nvcc" -gencode arch=compute_121a,code=sm_121a -O3 -std=c++17 -I/tmp/w225/src -shared -Xcompiler -fPIC,-w \
+      /tmp/w225/nemo_w225.cu -o "$dest/libnemo_w225.so" \
+ && rm -rf /tmp/w225
 COPY tuning/fp4-modules.json tuning/draft-vocab-32768.json /tuning/
 WORKDIR /engine
 ENTRYPOINT ["python", "-m", "vllm.entrypoints.cli.main"]
