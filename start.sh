@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Serves Mistral 5 Nano from my NVFP4-expert checkpoint on one DGX Spark.
-# Defaults = my production setup: 2.25-bit experts when decoding, NVFP4 trunk, FP8 output head with 2-bit screen, b12x decode MoE,
-# FlashInfer autotune, MTP depth 1 with a 32K-vocab drafter head and sampled drafts, Florian's GDP kernels and adaptive top-k experts, 1M context, 4 users.
+# Defaults = my production setup: my sparse 4-bit expert kernel, NVFP4 trunk, FP8 output head with 2-bit screen, b12x decode MoE,
+# FlashInfer autotune, MTP depth 1 with a 32K-vocab drafter head and sampled drafts, fused GDP kernels and adaptive top-k experts, 1M context, 4 users.
 set -euo pipefail
 cd "$(dirname "$0")"
 MODEL_DIR=${MODEL_DIR:-$HOME/models/NemoChonk-Nano-95B-A7B-Preview-NVFP4}
@@ -9,8 +9,7 @@ STATE_DIR=${STATE_DIR:-$PWD/state}   # holds the generated 2-bit head screen (~2
 IMAGE=${IMAGE:-nemochonk-spark:nvfp4}
 NAME=${NAME:-nemochonk}
 PORT=${PORT:-8000}
-EXPERTS=${EXPERTS:-2.25}     # 2.25 = andginja's 2.25-bit experts for decode steps of 1-8 tokens (prompts stay 4-bit) | 4 = 4-bit everywhere
-W225_FILE=${W225_FILE:-$HOME/models/moe_wht64_ldlq_225.bin}   # only read with EXPERTS=2.25
+SPARSE_EXPERTS=${SPARSE_EXPERTS:-1} # 1 = my sparse 4-bit expert kernel for decode steps of 1-8 tokens, 0 = FlashInfer's kernels
 TRUNK=${TRUNK:-nvfp4}        # nvfp4 (fastest) | mixed (ten blocks stay FP8) | fp8 (closest to the original)
 FP8_HEAD=${FP8_HEAD:-1}      # 1 = 8-bit output head (FP32 logits kept), 0 = BF16 head
 Q2_HEAD=${Q2_HEAD:-1}        # 1 = 2-bit screen + exact FP8 rescore of the head when decoding (needs FP8_HEAD=1)
@@ -19,24 +18,15 @@ MTP=${MTP:-1}                # draft tokens per step; 1 is fastest on GB10, 0 = 
 DRAFT_VOCAB=${DRAFT_VOCAB:-1} # 1 = drafter scores only the 32K most used tokens (output unchanged)
 DRAFT_SAMPLING=${DRAFT_SAMPLING:-probabilistic} # probabilistic = sample the draft token, greedy = always its top token
 AUTOTUNE=${AUTOTUNE:-1}      # 1 = time FlashInfer's kernel variants at first start and keep the fastest
-GDP_FAST=${GDP_FAST:-1}      # 1 = Florian's fused GDP decode/prefill kernels, parser cache, MTP prefill row skip
+GDP_FAST=${GDP_FAST:-1}      # 1 = fused GDP decode/prefill kernels, parser cache, MTP prefill row skip
 TOPK=${TOPK:-adaptive}       # adaptive = 6-10 experts per token (90% of routing weight), full = always 10
 CONTEXT=${CONTEXT:-1048576}
+MEMORY=${MEMORY:-0.83}
+PREFILL_CHUNK=${PREFILL_CHUNK:-8192} # prompt tokens per step
 SEQS=${SEQS:-4}
 q2_file="$STATE_DIR/q2-head-g64-v1.pt"
 extra=(-e NEMO_B12X_DECODE="$B12X")
-case $EXPERTS in   # 2.25 keeps both copies of the experts in memory, so vLLM gets a smaller share
-  2.25)
-    if [[ ! -s $W225_FILE ]]; then
-      echo "missing $W225_FILE (25 GB). Download it, or run EXPERTS=4 ./start.sh:" >&2
-      echo "  hf download andginja/Mistral-5-Nano-95B-A7B-WHT64-LDLQ-2.25bpw moe_wht64_ldlq_225.bin --local-dir ~/models" >&2
-      exit 1
-    fi
-    MEMORY=${MEMORY:-0.76}
-    extra+=(-v "$W225_FILE:/w225/experts-225.bin:ro" -e NEMO_W225=/w225/experts-225.bin) ;;
-  4) MEMORY=${MEMORY:-0.80} ;;
-  *) echo "EXPERTS must be 2.25 or 4" >&2; exit 1 ;;
-esac
+if [[ $SPARSE_EXPERTS == 1 ]]; then extra+=(-e NEMO_MOE4=1 -e NEMO_MEMORY_CAP="$(awk "BEGIN{print $MEMORY + 0.04}")"); fi
 case $TRUNK in   # the list says which trunk linears run in NVFP4; mounted so changing it needs no rebuild
   nvfp4) fp4_list=fp4-modules.json ;;
   mixed) fp4_list=fp4-modules-mixed.json; TRUNK=nvfp4 ;;
@@ -86,6 +76,6 @@ docker run -d --name "$NAME" --restart unless-stopped --gpus all --ipc host --oo
   --tokenizer-mode mistral --config-format mistral --load-format mistral \
   --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice \
   --moe-backend flashinfer_cutlass --dtype bfloat16 --max-num-seqs "$SEQS" --enable-prompt-tokens-details \
-  --max-model-len "$CONTEXT" --gpu-memory-utilization "$MEMORY" \
+  --max-num-batched-tokens "$PREFILL_CHUNK" --max-model-len "$CONTEXT" --gpu-memory-utilization "$MEMORY" \
   --mm-encoder-attn-backend TORCH_SDPA "${tune[@]}" "${spec[@]}" "$@"
 echo "started $NAME on 127.0.0.1:$PORT; first start takes ~5-10 minutes (load, JIT, CUDA graphs): docker logs -f $NAME"
