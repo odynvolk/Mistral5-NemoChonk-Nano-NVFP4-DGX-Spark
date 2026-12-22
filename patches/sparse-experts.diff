@@ -1,0 +1,29 @@
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py b/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py
+index 6686f4a..403de9a 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py
+@@ -118,7 +118,11 @@ class MistralNvfp4FusedMoE(ModelOptNvFp4FusedMoE):
+         layer.w13_input_scale.data.fill_(1.0)
+         layer.w2_input_scale.data.fill_(1.0)
+         super().process_weights_after_loading(layer)
+-        if os.environ.get("NEMO_B12X_DECODE") == "1":
++        if os.environ.get("NEMO_MOE4") == "1" and TEXT_LAYER.search(layer.layer_name):
++            from nemo_moe4 import attach
++
++            attach(self, layer)
++        elif os.environ.get("NEMO_B12X_DECODE") == "1":
+             self._init_b12x_decode(layer)
+ 
+     def _init_b12x_decode(self, layer):
+@@ -157,6 +161,11 @@ class MistralNvfp4FusedMoE(ModelOptNvFp4FusedMoE):
+         )
+ 
+     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
++        moe4 = getattr(self, "_moe4", None)
++        if moe4 is not None and 1 <= x.shape[0] <= 8 and shared_experts is None:
++            return moe4.run(x, topk_weights, topk_ids)
++        if moe4 is not None:
++            moe4.expand(topk_ids)
+         if os.environ.get("VLLM_ML5_MOE_ADAPTIVE_TOPK") == "1":
+             # Pruned slots (-1) reuse the row's top expert with weight 0, so the
+             # kernels read no extra expert weights and add exactly zero.

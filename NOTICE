@@ -10,11 +10,6 @@ commit 16916ca8d880553d3fa46e40715654c1b6d2f2c3), Apache-2.0, which is based on 
 Apache-2.0. scripts/patch-flashinfer.py modifies FlashInfer 0.7.6.post1 (https://github.com/flashinfer-ai/flashinfer),
 Apache-2.0, at image build time.
 
-patches/florian-ports.diff ports changes from Florian's fork (https://github.com/0x666c6f/Mistral5-NemoChonk-Preview),
-Apache-2.0: the GDP decode/prefill kernels, the Tekken parser cache, the MTP prefill row skip and adaptive top-k routing.
-
-w225/nemo_w225.cu calls the 2.25-bit expert kernels from spark.cu (https://github.com/andginja/spark.cu, commit
-b4737c7ad3d8869e161af2c52c21572cb661f121), Copyright (c) 2026 André Ginja, MIT. docker/Dockerfile downloads them at image
-build time and keeps their license in the image. The 2.25-bit weights are a separate download by the same author.
+patches/gdp-adaptive-experts.diff contains code from https://github.com/0x666c6f/Mistral5-NemoChonk-Preview, Apache-2.0: the GDP decode/prefill kernels, the Tekken parser cache, the MTP prefill row skip and adaptive top-k routing.
 
 This project is not affiliated with Mistral AI, NVIDIA, the vLLM project or FlashInfer.
