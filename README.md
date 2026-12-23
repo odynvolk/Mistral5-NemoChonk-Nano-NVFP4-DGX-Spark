@@ -267,7 +267,12 @@ The first `start.sh` builds the 2-bit head screen from the checkpoint into `./st
 | `MEMORY` | `0.83` | vLLM `--gpu-memory-utilization` |
 | `PREFILL_CHUNK` | `8192` | prompt tokens per step; smaller chunks make long prompts slower |
 | `SEQS` | `4` | concurrent requests |
-| `PORT` / `NAME` / `MODEL_DIR` / `IMAGE` | | |
+| `SERVED_MODEL_NAME` | `nemochonk` | model name passed to `--served-model-name` |
+| `HOST` | `127.0.0.1` | interface for the published port; `0.0.0.0` exposes all interfaces; vLLM keeps `--host 0.0.0.0` inside the container for Docker forwarding |
+| `PORT` | `8000` | host port published on `$HOST`; the container server remains on 8000 |
+| `NAME` | `nemochonk` | Docker container name; use `SERVED_MODEL_NAME` to change the API model name |
+| `MODEL_DIR` | `$HOME/models/NemoChonk-Nano-95B-A7B-Preview-NVFP4` | local checkpoint directory mounted read-only as `/model` |
+| `IMAGE` | `nemochonk-spark:nvfp4` | Docker image used for serving |
 
 Check the server with `NANO_URL=http://127.0.0.1:8000 python3 eval/checks.py smoke`, which runs math, code, a tool call and an image. Benchmark it with `python3 eval/checks.py bench > out.jsonl && python3 eval/benchsum.py out.jsonl`.
 
