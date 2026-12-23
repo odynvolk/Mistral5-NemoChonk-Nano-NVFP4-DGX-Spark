@@ -13,5 +13,6 @@ git -C engine clean -qfd
 git -C engine apply ../patches/nemochonk-sm121.diff
 git -C engine apply ../patches/gdp-adaptive-experts.diff
 git -C engine apply ../patches/sparse-experts.diff
+git -C engine apply ../patches/expert-overlap.diff
 docker build ${BASE_IMAGE:+--build-arg BASE_IMAGE=$BASE_IMAGE} -t "$TAG" -f docker/Dockerfile .
 echo "built $TAG"

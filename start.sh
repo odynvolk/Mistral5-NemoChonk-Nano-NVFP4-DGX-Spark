@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Serves Mistral 5 Nano from my NVFP4-expert checkpoint on one DGX Spark.
-# Defaults = my production setup: my sparse 4-bit expert kernel, NVFP4 trunk, FP8 output head with 2-bit screen, b12x decode MoE,
+# Defaults = my production setup: my sparse 4-bit expert kernel running beside the rest of the layer, NVFP4 trunk, FP8 output head with 2-bit screen, b12x decode MoE,
 # FlashInfer autotune, MTP depth 1 with a 32K-vocab drafter head and sampled drafts, fused GDP kernels and adaptive top-k experts, 1M context, 4 users.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -10,6 +10,7 @@ IMAGE=${IMAGE:-nemochonk-spark:nvfp4}
 NAME=${NAME:-nemochonk}
 PORT=${PORT:-8000}
 SPARSE_EXPERTS=${SPARSE_EXPERTS:-1} # 1 = my sparse 4-bit expert kernel for decode steps of 1-8 tokens, 0 = FlashInfer's kernels
+OVERLAP=${OVERLAP:-1}         # 1 = run the sparse experts beside the rest of the layer when decoding (needs SPARSE_EXPERTS=1), 0 = one after the other
 TRUNK=${TRUNK:-nvfp4}        # nvfp4 (fastest) | mixed (ten blocks stay FP8) | fp8 (closest to the original)
 FP8_HEAD=${FP8_HEAD:-1}      # 1 = 8-bit output head (FP32 logits kept), 0 = BF16 head
 Q2_HEAD=${Q2_HEAD:-1}        # 1 = 2-bit screen + exact FP8 rescore of the head when decoding (needs FP8_HEAD=1)
@@ -26,7 +27,7 @@ PREFILL_CHUNK=${PREFILL_CHUNK:-8192} # prompt tokens per step
 SEQS=${SEQS:-4}
 q2_file="$STATE_DIR/q2-head-g64-v1.pt"
 extra=(-e NEMO_B12X_DECODE="$B12X")
-if [[ $SPARSE_EXPERTS == 1 ]]; then extra+=(-e NEMO_MOE4=1 -e NEMO_MEMORY_CAP="$(awk "BEGIN{print $MEMORY + 0.04}")"); fi
+if [[ $SPARSE_EXPERTS == 1 ]]; then extra+=(-e NEMO_MOE4=1 -e NEMO_MEMORY_CAP="$(awk "BEGIN{print $MEMORY + 0.04}")" -e NEMO_OVERLAP="$OVERLAP" -e NEMO_OVERLAP_PRIORITY=experts); fi
 case $TRUNK in   # the list says which trunk linears run in NVFP4; mounted so changing it needs no rebuild
   nvfp4) fp4_list=fp4-modules.json ;;
   mixed) fp4_list=fp4-modules-mixed.json; TRUNK=nvfp4 ;;
