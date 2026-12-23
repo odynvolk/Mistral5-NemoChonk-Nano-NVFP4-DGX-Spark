@@ -1,8 +1,9 @@
-# Mistral 5 Nano (NemoChonk 95B-A7B) NVFP4 on One DGX Spark: ~87 tok/s single, ~200 tok/s at 4, 1M context
+# Mistral 5 Nano (NemoChonk 95B-A7B) NVFP4 on One DGX Spark: ~91 tok/s single, ~204 tok/s at 4, 1M context
 
 This is my production setup for [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark (GB10, sm_121). It uses my NVFP4 checkpoint [sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4](https://huggingface.co/sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4) and Mistral's vLLM fork with my patches for sm_121:
 
 - When writing (decode steps of 1–8 tokens), the routed experts run on **my own sparse 4-bit kernel** ([`moe4/`](moe4/)). It skips every weight that would be multiplied by zero, so it's faster and closer to exact than the stock 4-bit kernel. Prompts use FlashInfer's native FP4 kernels.
+- Those experts run **at the same time as the rest of their layer**, not after it.
 - The BF16 trunk is quantized to NVFP4 at load. Only the output head, the MTP layer and the sparse-attention indexer are FP8.
 - The output head is 8-bit and still returns FP32 logits. When decoding, a 2-bit copy screens the vocabulary first and the 8-bit head rescores only the candidates exactly.
 - The drafter's own experts run on FlashInfer's b12x kernel.
@@ -41,9 +42,10 @@ Decode tok/s on one DGX Spark. Prompts: "write a CLI task manager with tests" (c
 | + adaptive top-k experts | 1 | 70.8 / 66.3 | 164.7 / 160.1 |
 | + last ten blocks to NVFP4 | 1 | 76.1 / 73.3 | 170.3 / 165.1 |
 | + autotune and sampled drafts (`SPARSE_EXPERTS=0`) | 1 | 77.1 / 75.0 | 173.2 / 169.8 |
-| **+ my sparse 4-bit experts (default)** | **1** | **87.2 / 86.3** | **200.5 / 194.7** |
+| + my sparse 4-bit experts (`OVERLAP=0`) | 1 | 87.2 / 86.3 | 200.5 / 194.7 |
+| **+ experts beside the rest of the layer (default)** | **1** | **91.9 / 91.6** | **204.0 / 204.6** |
 
-The "+ 32K-vocab drafter head" to "+ 2-bit head screen" rows were measured on 18 December 2026, each against a fresh run of the row above. The next three rows were measured on 19 December 2026 against a same-session baseline of 60.9 / 58.7 and 138.5 / 136.1. The "+ last ten blocks" row was measured on 20 December 2026 against a same-day baseline of 71.1 / 66.8 and 163.7 / 162.1. The autotune row is the mean of three runs on 21 December 2026 ([raw](results/bench-default-20261221.jsonl)), and the last row the mean of three runs on 22 December 2026 ([raw](results/bench-sparse-experts.jsonl)), both on an idle server. The autotune row has no fresh baseline; its same-day comparison is [below](#autotune-and-sampled-drafts). Run-to-run noise is about ±2% at one user, and up to ±4% at 4 users.
+The "+ 32K-vocab drafter head" to "+ 2-bit head screen" rows were measured on 18 December 2026, each against a fresh run of the row above. The next three rows were measured on 19 December 2026 against a same-session baseline of 60.9 / 58.7 and 138.5 / 136.1. The "+ last ten blocks" row was measured on 20 December 2026 against a same-day baseline of 71.1 / 66.8 and 163.7 / 162.1. The autotune row is the mean of three runs on 21 December 2026 ([raw](results/bench-default-20261221.jsonl)), and the sparse experts row the mean of three runs on 22 December 2026 ([raw](results/bench-sparse-experts.jsonl)), both on an idle server. The last row is the mean of three runs on 23 December 2026 ([raw](results/bench-expert-overlap.jsonl)) against a same-day baseline of 87.1 / 85.1 and 200.7 / 198.9 ([raw](results/bench-expert-overlap-baseline.jsonl)). The autotune row has no fresh baseline; its same-day comparison is [below](#autotune-and-sampled-drafts). Run-to-run noise is about ±2% at one user, and up to ±4% at 4 users.
 
 **Prefill** (cold, one request): about 4,540 tok/s on a 22K-token prompt with the defaults. Before the sparse experts and 8K prompt chunks it was about 4,140 tok/s on a 24K-token prompt.
 
@@ -103,7 +105,7 @@ I also tried keeping the expert router in BF16 instead of FP32. Its logits never
 | Experts when decoding | One user, code / prose | 4 users, code / prose | Output error |
 | --- | ---: | ---: | ---: |
 | FlashInfer 4-bit (`SPARSE_EXPERTS=0`) | 77.1 / 75.0 | 173.2 / 169.8 | ~10% |
-| **My sparse 4-bit kernel (default)** | **87.2 / 86.3** | **200.5 / 194.7** | **0.19%** |
+| **My sparse 4-bit kernel** (`OVERLAP=0`) | **87.2 / 86.3** | **200.5 / 194.7** | **0.19%** |
 
 Output error is relative L2 against exact arithmetic on the same 4-bit weights, on real activations recorded from one layer.
 
@@ -118,6 +120,22 @@ Together an expert costs about 1.9 MB of reads instead of 3.54 MB.
 
 At load, every layer is compared with FlashInfer's kernel, and the rebuilt weights must match the originals bit for bit, or the server refuses to start.
 
+### Experts beside the rest of the layer
+
+**Running the experts at the same time as the rest of their layer adds 5–8% at one user and 2–3% at 4** (23 December 2026, mean of three runs each, tok/s):
+
+| | One user, code / prose | 4 users, code / prose | 22K prefill |
+| --- | ---: | ---: | ---: |
+| One after the other (`OVERLAP=0`) | 87.1 / 85.1 | 200.7 / 198.9 | ~4,540 (22 December) |
+| **Side by side (default)** | **91.9 / 91.6** | **204.0 / 204.6** | ~4,500 |
+
+The 4-user gain is within run-to-run noise.
+
+- **Why it's possible.** In Mistral 5 the routed experts read the layer's input, not the attention output, so they don't have to wait for it.
+- **What was missing.** Mistral's engine has this mode, but turns it on only for its datacenter expert kernels. [`patches/expert-overlap.diff`](patches/expert-overlap.diff) lets my sparse kernel use it: the experts start on a second CUDA stream, and the layer waits for them at the end.
+- **Decoding only.** Prompts run one after the other as before, because FlashInfer's CUTLASS experts would slow the rest of the layer down.
+- **Same math.** Only the order of the work changes. My 488-question eval scores 485 with it, against 486 before.
+
 ### Autotune and sampled drafts
 
 **Together they add a few percent more** (21 December 2026, mean of two runs each, tok/s):
@@ -131,9 +149,9 @@ At load, every layer is compared with FlashInfer's kernel, and the rebuilt weigh
 | + autotune | 0.6 | 68.5 / 64.5 | 162.2 / 160.9 |
 | **+ sampled drafts** | 0.6 | 67.7 / 67.0 | 168.8 / 165.7 |
 
-These gains are close to the noise: single runs of the same setup differed by up to about 9%, and a later single run of the default at temp 0.6 gave 70.0 / 68.3 and 166.3 / 161.1. These runs use different prompts from the main speed table, so compare them only with each other. They also predate the sparse experts. Raw runs: [`results/bench-autotune-probabilistic.jsonl`](results/bench-autotune-probabilistic.jsonl).
+These gains are close to the noise: single runs of the same setup differed by up to about 9%, and a later single run of the default at temp 0.6 gave 70.0 / 68.3 and 166.3 / 161.1. These runs use different prompts from the main speed table, so compare them only with each other. They also predate the sparse experts and the side-by-side mode. Raw runs: [`results/bench-autotune-probabilistic.jsonl`](results/bench-autotune-probabilistic.jsonl).
 
-- **Autotune.** Mistral's fork turns FlashInfer's autotuner off for this model, because tuned MoE kernels can deadlock when the experts run beside other work on part of the GPU. This setup doesn't use that mode, and I saw no hangs. It matters more now that all 200 trunk linears run on FlashInfer's FP4 kernels.
+- **Autotune.** Mistral's fork turns FlashInfer's autotuner off for this model, because tuned MoE kernels can deadlock when the experts run beside other work on part of the GPU. The only experts I run beside other work are my own sparse kernel, not FlashInfer's, and I saw no hangs. It matters more now that all 200 trunk linears run on FlashInfer's FP4 kernels.
 - **Sampled drafts.** By default vLLM's drafter always proposes its top token. Sampling the proposal from the drafter's own distribution raised acceptance at temp 0.6 from 57% to 61%. At temp 0 both draft the same way, and greedy drafting was 1–2% faster at 4 users, so use `DRAFT_SAMPLING=greedy` if you only run at 0. I haven't measured Mistral's recommended temp 1.0.
 
 ## Quality
@@ -142,11 +160,11 @@ These gains are close to the noise: single runs of the same setup differed by up
 
 | Check | Score |
 | --- | ---: |
-| 488-question eval (arithmetic, code run against tests, tool calls, 16K-token needles) | 486 / 488 |
-| Tool calls and JSON | 64 / 64 |
-| Code tasks | 39 / 40 |
+| 488-question eval (arithmetic, code run against tests, tool calls, 16K-token needles) | 485 / 488 |
+| Tool calls and JSON (before the side-by-side mode) | 64 / 64 |
+| Code tasks (before the side-by-side mode) | 39 / 40 |
 
-The two eval misses were one arithmetic question and one code task, and the same code question is the miss in the 40. I haven't rerun the KL check with the sparse kernel or tested it in long agent sessions.
+The three eval misses are one arithmetic question and two code tasks; before the side-by-side mode it was 486, with one code miss. I haven't rerun the KL check with the sparse kernel or tested it in long agent sessions.
 
 **Everything below was measured before the sparse experts, with FlashInfer's 4-bit kernels.** The checks below use teacher-forced logits over the full 262,144-token vocabulary, on 2,048 held-out positions (4 technical prose excerpts and 4 code excerpts). KL is forward KL from the BF16-trunk reference, in nats per token.
 
@@ -197,7 +215,7 @@ The reference above already uses my NVFP4 experts with 4-bit activations, so the
 | Vision encoder | `--mm-encoder-attn-backend TORCH_SDPA` | The wheel's FlashAttention has only CUDA 13.2 PTX, so it fails with `cudaErrorUnsupportedPtxVersion` on driver 580. |
 | Weight loading | The NVFP4 expert scales are tagged for the fork's legacy MoE loader | Without that, loading stops with `quant method must be one of [...]`. |
 
-My engine changes are one diff against the fork: [`patches/nemochonk-sm121.diff`](patches/nemochonk-sm121.diff), 11 files, +423 lines. The GDP kernels and adaptive top-k are a second: [`patches/gdp-adaptive-experts.diff`](patches/gdp-adaptive-experts.diff), 17 files. The hook for my sparse experts is a third, small one: [`patches/sparse-experts.diff`](patches/sparse-experts.diff). The head screen is a small package in [`q2head/`](q2head/).
+My engine changes are one diff against the fork: [`patches/nemochonk-sm121.diff`](patches/nemochonk-sm121.diff), 11 files, +423 lines. The GDP kernels and adaptive top-k are a second: [`patches/gdp-adaptive-experts.diff`](patches/gdp-adaptive-experts.diff), 17 files. The hook for my sparse experts is a third, small one: [`patches/sparse-experts.diff`](patches/sparse-experts.diff), and running them beside the rest of the layer is a fourth: [`patches/expert-overlap.diff`](patches/expert-overlap.diff). The head screen is a small package in [`q2head/`](q2head/).
 
 ## Install
 
@@ -217,7 +235,7 @@ Updating from an earlier version of this recipe? `git pull`, run `./build.sh` ag
 
 - installs PyTorch 2.14.0+cu132 and the fork's requirements;
 - installs the aarch64 vLLM wheel pinned by Mistral's model card (`5443de9e`);
-- applies the three diffs to the fork, then lays its sources over the wheel;
+- applies the four diffs to the fork, then lays its sources over the wheel;
 - patches FlashInfer 0.7.6.post1 and prebuilds its fused-MoE module for `sm_121a`;
 - adds the clamped activation to FlashInfer's b12x kernel and compiles the head-screen kernel;
 - compiles my sparse expert kernel.
@@ -233,6 +251,7 @@ The first `start.sh` builds the 2-bit head screen from the checkpoint into `./st
 | Variable | Default | |
 | --- | --- | --- |
 | `SPARSE_EXPERTS` | `1` | my sparse 4-bit kernel for decode steps of 1–8 tokens, `0` = FlashInfer's kernels |
+| `OVERLAP` | `1` | runs the sparse experts beside the rest of the layer when decoding (needs `SPARSE_EXPERTS=1`), `0` = one after the other |
 | `TRUNK` | `nvfp4` | `mixed` = ten blocks stay FP8 (about 7–9% slower at one user, less drift), `fp8` = every trunk linear FP8 (slowest, closest to the original) |
 | `FP8_HEAD` | `1` | `0` = BF16 head |
 | `Q2_HEAD` | `1` | 2-bit head screen when decoding (needs `FP8_HEAD=1`), `0` = full head every step |

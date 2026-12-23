@@ -1,0 +1,99 @@
+--- a/vllm/models/mistral/mistral_large5/nvidia/routed_moe_overlap.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/routed_moe_overlap.py
+@@ -112,6 +112,13 @@
+     def forces_clc(self, num_tokens: int) -> bool:
+         return num_tokens >= self.clc_min_tokens
+ 
++
++# NEMO_OVERLAP: run the sparse 4-bit decode kernel (nemo_moe4, at most 8 tokens) on the side stream. Larger batches go
++# through FlashInfer's CUTLASS experts, which must not share the GPU, so they stay on the main stream.
++_NEMO = os.environ.get("NEMO_OVERLAP", "0") == "1" and os.environ.get("NEMO_MOE4") == "1"
++_NEMO_PRIORITY = os.environ.get("NEMO_OVERLAP_PRIORITY", "main")  # main | equal | experts
++_NEMO_TOKENS = 8
++_nemo_seen: dict[tuple[int, str], int] = {}
+ 
+ CONFIGS_DIR = Path(__file__).with_name("routed_moe_overlap_configs")
+ _SUPPORTED_EXPERTS = (FlashInferCuteDSLMxfp4Experts,)
+@@ -342,6 +349,8 @@
+     logger.info_once("Routed MoE side stream enabled.")
+     # A dedicated stream: the global aux_stream() also carries FusedMoE's
+     # shared-expert overlap, LoRA and the sparse indexer.
++    if _NEMO and _NEMO_PRIORITY == "experts":
++        return torch.cuda.Stream(priority=-1)
+     return torch.cuda.Stream()
+ 
+ 
+@@ -400,7 +409,8 @@
+         # The routed input and router logits of a `fork_routed`, until launch.
+         self.routed: tuple[torch.Tensor, torch.Tensor] | None = None
+         self.keep: tuple[torch.Tensor, ...] = ()
+-        self.checked_experts = False
++        self.checked_experts = _NEMO
++        self.inline = False
+ 
+     @property
+     def runs_side_all_reduce(self) -> bool:
+@@ -424,7 +434,11 @@
+         to the block."""
+         experts_cls = getattr(runner._quant_method, "experts_cls", None)
+         experts_name = getattr(experts_cls, "__name__", experts_cls)
+-        policy = _policy_for(experts_cls, runner.moe_config)
++        if _NEMO and experts_name == "FlashInferExperts":
++            never = 1 << 62
++            policy = _OverlapPolicy(0, never, never)
++        else:
++            policy = _policy_for(experts_cls, runner.moe_config)
+         if policy is None:
+             if experts_cls not in _SUPPORTED_EXPERTS:
+                 logger.info_once(
+@@ -452,8 +466,9 @@
+         # Read at forward time; the runner asserts that its kernel does not
+         # reduce the output either.
+         runner.moe_config.skip_final_all_reduce = True
+-        _install_main_stream_priority()
+-        _install_node_priorities()
++        if not _NEMO or _NEMO_PRIORITY == "main":
++            _install_main_stream_priority()
++            _install_node_priorities()
+         name = f"{prefix}.routed_moe_overlap"
+         if name in compilation_config.static_forward_context:
+             raise ValueError(f"Duplicate layer name: {name}")
+@@ -484,7 +499,7 @@
+                     shortcut.device.index, self.policy.green_sm_count
+                 )
+             self._launch(
+-                shortcut, True, num_tokens <= self.policy.side_all_reduce_max_tokens
++                shortcut, not _NEMO, num_tokens <= self.policy.side_all_reduce_max_tokens
+             )
+         elif not torch.cuda.is_current_stream_capturing():
+             self._launch(shortcut, False, False)
+@@ -553,6 +568,19 @@
+             prologue_inputs = (routed_input, router_logits)
+         # Main-stream allocations that the side stream reads.
+         self.keep = prologue_inputs
++        if _NEMO:
++            tokens = prologue_inputs[0].shape[0]
++            capturing = torch.cuda.is_current_stream_capturing()
++            self.inline = tokens > _NEMO_TOKENS or (
++                capturing and not _captures_whole_forward()
++            )
++            key = (tokens, "inline" if self.inline else "side")
++            if capturing and key not in _nemo_seen:
++                _nemo_seen[key] = 1
++                logger.info("Routed MoE overlap: %d-token graph runs %s.", *key)
++            if self.inline:
++                self.pending = self.runner(*prologue_inputs)
++                return
+         self.fork_event.record(current_stream())
+         with torch.cuda.stream(self.fork_stream):
+             self.fork_stream.wait_event(self.fork_event)
+@@ -580,7 +608,8 @@
+         )
+         output = self.pending
+         assert output is not None, f"{self.name}: join without a fork"
+-        current_stream().wait_event(self.join_event)
++        if not self.inline:
++            current_stream().wait_event(self.join_event)
+         self.pending = None
+         self.keep = ()
+         self.quantized = None
