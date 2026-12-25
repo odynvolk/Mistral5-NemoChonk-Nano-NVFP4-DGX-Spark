@@ -1,0 +1,26 @@
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/mtp.py b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+index dfe81d1..d643116 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/mtp.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/mtp.py
+@@ -202,14 +202,16 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
+         if active_rows is not None:
+             attn_out = attn_out[active_rows]
+             residual = residual[active_rows]
+-        shortcut_in = residual if self.has_shortcut else None
++        # The fused add + norm below may write into `residual`, so norm the shortcut first.
++        routed_in = None
++        if self.has_shortcut:
++            assert isinstance(self.mlp, MistralLatentMoE)
++            assert self.mlp.shortcut_norm is not None
++            routed_in = self.mlp.shortcut_norm(residual)
+         normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
+ 
+         if isinstance(self.mlp, MistralLatentMoE):
+-            if self.has_shortcut:
+-                assert shortcut_in is not None and self.mlp.shortcut_norm is not None
+-                routed_in = self.mlp.shortcut_norm(shortcut_in)
+-            else:
++            if routed_in is None:
+                 routed_in = normed_ffn
+             routed_out, shared_out = self.mlp(normed_ffn, routed_in, routed_in)
+             ffn_out = routed_out + shared_out

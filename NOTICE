@@ -12,4 +12,7 @@ Apache-2.0, at image build time.
 
 patches/gdp-adaptive-experts.diff contains code from https://github.com/0x666c6f/Mistral5-NemoChonk-Preview, Apache-2.0: the GDP decode/prefill kernels, the Tekken parser cache, the MTP prefill row skip and adaptive top-k routing.
 
+patches/drafter-shortcut.diff modifies the same fork. It fixes the bug first reported and fixed in vLLM by gitbisector
+(https://github.com/vllm-project/vllm/pull/75718, Apache-2.0).
+
 This project is not affiliated with Mistral AI, NVIDIA, the vLLM project or FlashInfer.
