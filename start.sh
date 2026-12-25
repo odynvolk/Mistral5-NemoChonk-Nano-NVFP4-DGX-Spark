@@ -9,7 +9,7 @@ STATE_DIR=${STATE_DIR:-$PWD/state}   # holds the generated 2-bit head screen (~2
 IMAGE=${IMAGE:-nemochonk-spark:nvfp4}
 NAME=${NAME:-nemochonk}
 PORT=${PORT:-8000}
-SPARSE_EXPERTS=${SPARSE_EXPERTS:-1} # 1 = my sparse 4-bit expert kernel for decode steps of 1-8 tokens, 0 = FlashInfer's kernels
+SPARSE_EXPERTS=${SPARSE_EXPERTS:-1} # 1 = my sparse 4-bit expert kernel for decode steps of 1-16 tokens, 0 = FlashInfer's kernels
 OVERLAP=${OVERLAP:-1}         # 1 = run the sparse experts beside the rest of the layer when decoding (needs SPARSE_EXPERTS=1), 0 = one after the other
 KEEP_ROWS=${KEEP_ROWS:-14}     # layers (0-28) that keep prompt-ready expert weights in memory: faster prompts, ~0.8 GB less chat cache each
 TRUNK=${TRUNK:-nvfp4}        # nvfp4 (fastest) | mixed (ten blocks stay FP8) | fp8 (closest to the original)

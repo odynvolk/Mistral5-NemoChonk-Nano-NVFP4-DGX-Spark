@@ -1,4 +1,4 @@
-"""Sparse 4-bit routed experts for decode steps of 1..8 tokens (NEMO_MOE4=1). Kernels: moe4.cu."""
+"""Sparse 4-bit routed experts for decode steps of 1..16 tokens (NEMO_MOE4=1). Kernels: moe4.cu."""
 import ctypes
 import os
 
@@ -109,7 +109,7 @@ def attach(method, layer):
     device = layer.w13_weight.device
     gen = torch.Generator(device).manual_seed(len(_loaded))
     worst = 1.0
-    for tokens in (1, 2, 5, 8):
+    for tokens in (1, 2, 5, 8, 16):
         x = torch.randn(tokens, LAT, device=device, generator=gen).to(torch.bfloat16)
         ids = torch.rand(tokens, EXPERTS, device=device, generator=gen).topk(TOPK).indices.to(torch.int32)
         weights = torch.full((tokens, TOPK), 0.316, dtype=torch.float32, device=device)

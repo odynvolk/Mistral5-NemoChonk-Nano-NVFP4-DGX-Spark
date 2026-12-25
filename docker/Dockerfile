@@ -29,7 +29,7 @@ RUN dest="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/
  && mkdir -p "$dest" && cp /tmp/q2head/*.py "$dest/" \
  && "$CUDA_HOME/bin/nvcc" -O3 -std=c++17 -arch=sm_121a -shared -Xcompiler -fPIC /tmp/q2head/screen.cu -o "$dest/screen.so" \
  && rm -rf /tmp/q2head
-# My sparse 4-bit expert kernel (decode steps of 1-8 tokens).
+# My sparse 4-bit expert kernel (decode steps of 1-16 tokens).
 COPY moe4 /tmp/moe4
 RUN dest="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/nemo_moe4" \
  && mkdir -p "$dest" && cp /tmp/moe4/__init__.py "$dest/" \

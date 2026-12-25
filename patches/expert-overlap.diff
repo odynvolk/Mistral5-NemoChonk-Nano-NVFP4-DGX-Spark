@@ -5,11 +5,11 @@
          return num_tokens >= self.clc_min_tokens
  
 +
-+# NEMO_OVERLAP: run the sparse 4-bit decode kernel (nemo_moe4, at most 8 tokens) on the side stream. Larger batches go
++# NEMO_OVERLAP: run the sparse 4-bit decode kernel (nemo_moe4, at most 16 tokens) on the side stream. Larger batches go
 +# through FlashInfer's CUTLASS experts, which must not share the GPU, so they stay on the main stream.
 +_NEMO = os.environ.get("NEMO_OVERLAP", "0") == "1" and os.environ.get("NEMO_MOE4") == "1"
 +_NEMO_PRIORITY = os.environ.get("NEMO_OVERLAP_PRIORITY", "main")  # main | equal | experts
-+_NEMO_TOKENS = 8
++_NEMO_TOKENS = 16
 +_nemo_seen: dict[tuple[int, str], int] = {}
  
  CONFIGS_DIR = Path(__file__).with_name("routed_moe_overlap_configs")
