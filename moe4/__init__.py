@@ -7,6 +7,7 @@ import torch
 EXPERTS, MID, LAT, TOPK = 512, 4096, 768, 10
 _lib = _scratch = _rows = _used = None
 _loaded = []
+KEEP_ROWS = int(os.environ.get("NEMO_KEEP_ROWS", "0"))  # layers whose row-major copy stays in memory for prompts
 
 
 def _library():
@@ -34,6 +35,8 @@ def _nibbles(scale):
 
 
 class Experts:
+    keeps_rows = False
+
     def __init__(self, layer):
         global _scratch
         w1, w2 = layer.w13_weight, layer.w2_weight
@@ -75,6 +78,8 @@ class Experts:
 
     def expand(self, ids):
         """Rebuild the row-major second matrix of the routed experts, for prompts."""
+        if self.keeps_rows:
+            return
         ids = ids.to(torch.int32).contiguous()
         code = _library().nemo_moe4_expand(self.cols2.data_ptr(), ids.data_ptr(), _used.data_ptr(), _rows.data_ptr(),
                                            ids.numel(), torch.cuda.current_stream().cuda_stream)
@@ -84,6 +89,9 @@ class Experts:
     def share_rows(self, layer):
         """Free this layer's row-major copy; all layers rebuild theirs in one shared buffer."""
         global _rows, _used
+        if len(_loaded) < KEEP_ROWS:
+            self.keeps_rows = True
+            return
         if _rows is None:
             _rows = torch.empty_like(layer.w2_weight)
             _used = torch.empty(EXPERTS, dtype=torch.uint8, device=_rows.device)

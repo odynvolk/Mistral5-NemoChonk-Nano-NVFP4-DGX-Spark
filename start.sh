@@ -11,6 +11,7 @@ NAME=${NAME:-nemochonk}
 PORT=${PORT:-8000}
 SPARSE_EXPERTS=${SPARSE_EXPERTS:-1} # 1 = my sparse 4-bit expert kernel for decode steps of 1-8 tokens, 0 = FlashInfer's kernels
 OVERLAP=${OVERLAP:-1}         # 1 = run the sparse experts beside the rest of the layer when decoding (needs SPARSE_EXPERTS=1), 0 = one after the other
+KEEP_ROWS=${KEEP_ROWS:-14}     # layers (0-28) that keep prompt-ready expert weights in memory: faster prompts, ~0.8 GB less chat cache each
 TRUNK=${TRUNK:-nvfp4}        # nvfp4 (fastest) | mixed (ten blocks stay FP8) | fp8 (closest to the original)
 FP8_HEAD=${FP8_HEAD:-1}      # 1 = 8-bit output head (FP32 logits kept), 0 = BF16 head
 Q2_HEAD=${Q2_HEAD:-1}        # 1 = 2-bit screen + exact FP8 rescore of the head when decoding (needs FP8_HEAD=1)
@@ -27,7 +28,7 @@ PREFILL_CHUNK=${PREFILL_CHUNK:-8192} # prompt tokens per step
 SEQS=${SEQS:-4}
 q2_file="$STATE_DIR/q2-head-g64-v1.pt"
 extra=(-e NEMO_B12X_DECODE="$B12X")
-if [[ $SPARSE_EXPERTS == 1 ]]; then extra+=(-e NEMO_MOE4=1 -e NEMO_MEMORY_CAP="$(awk "BEGIN{print $MEMORY + 0.04}")" -e NEMO_OVERLAP="$OVERLAP" -e NEMO_OVERLAP_PRIORITY=experts); fi
+if [[ $SPARSE_EXPERTS == 1 ]]; then extra+=(-e NEMO_MOE4=1 -e NEMO_KEEP_ROWS="$KEEP_ROWS" -e NEMO_MEMORY_CAP="$(awk "BEGIN{print $MEMORY + 0.04}")" -e NEMO_OVERLAP="$OVERLAP" -e NEMO_OVERLAP_PRIORITY=experts); fi
 case $TRUNK in   # the list says which trunk linears run in NVFP4; mounted so changing it needs no rebuild
   nvfp4) fp4_list=fp4-modules.json ;;
   mixed) fp4_list=fp4-modules-mixed.json; TRUNK=nvfp4 ;;
