@@ -1,5 +1,7 @@
 # Mistral 5 Nano (NemoChonk 95B-A7B) NVFP4 on One DGX Spark: ~91 tok/s single, ~204 tok/s at 4, 1M context
 
+> **Update, 25 December 2026: please pull and run `./build.sh` again.** Earlier versions had a bug that slightly garbled long prompts when `TOPK=adaptive` (the default), and this one fixes it. It also reads prompts faster: about 9% on my [Lean version](https://github.com/sojufx/Mistral5-Nano-Lean-NVFP4-DGX-Spark), which uses the same engine. The weights haven't changed. The speed and quality numbers below were measured before this fix. [What went wrong](https://github.com/sojufx/Mistral5-Nano-Lean-NVFP4-DGX-Spark#prompt-reading)
+
 This is my production setup for [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark (GB10, sm_121). It uses my NVFP4 checkpoint [sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4](https://huggingface.co/sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4) and Mistral's vLLM fork with my patches for sm_121:
 
 - When writing (decode steps of 1–8 tokens), the routed experts run on **my own sparse 4-bit kernel** ([`moe4/`](moe4/)). It skips every weight that would be multiplied by zero, so it's faster and closer to exact than the stock 4-bit kernel. Prompts use FlashInfer's native FP4 kernels.
@@ -12,7 +14,7 @@ This is my production setup for [Mistral 5 Nano Preview](https://huggingface.co/
 - The linear-attention (GDP) layers use fused decode and prefill kernels.
 - Each token uses 6 to 10 experts instead of always 10: it keeps the fewest that cover 90% of its routing weight.
 
-The full 1,048,576-token context, vision, tool calling and reasoning all work, with 4 concurrent users sharing about 6.3M tokens of KV cache. It has served my endpoint since 17 December 2026.
+The full 1,048,576-token context, vision, tool calling and reasoning all work, with 4 concurrent users sharing about 6.3M tokens of KV cache (with `KEEP_ROWS=0`; the new default of 14 uses roughly 2M of that to read prompts faster). It has served my endpoint since 17 December 2026.
 
 Mistral's reference engine supports Hopper (sm_90) and datacenter Blackwell (sm_100/103) only. Its Blackwell MoE kernels, FlashMLA sparse attention and MXFP8 GEMMs don't run on GB10, and several precompiled kernels in its wheel carry CUDA 13.2 PTX that the Spark's driver 580 (CUDA 13.0) refuses.
 
@@ -116,7 +118,7 @@ Output error is relative L2 against exact arithmetic on the same 4-bit weights, 
 
 Together an expert costs about 1.9 MB of reads instead of 3.54 MB.
 
-**It doesn't cost chat memory.** Skipping columns needs the second matrix stored by column, while the prompt kernel needs it by row. Keeping both would take 21 GiB more, so only the column copy stays, and the row version is rebuilt on the fly for the experts a prompt uses. The weights take about 61 GiB. Prompts are read in chunks of 8,192 tokens, so the rebuild happens less often.
+**It doesn't cost chat memory.** Skipping columns needs the second matrix stored by column, while the prompt kernel needs it by row. Keeping both would take 21 GiB more, so only the column copy stays, and the row version is rebuilt on the fly for the experts a prompt uses. The weights take about 61 GiB. Prompts are read in chunks of 8,192 tokens, so the rebuild happens less often. Since 25 December, 14 of the 28 layers keep both copies, because it makes prompts about 5% faster. `KEEP_ROWS=0` goes back to one copy.
 
 At load, every layer is compared with FlashInfer's kernel, and the rebuilt weights must match the originals bit for bit, or the server refuses to start.
 
@@ -215,7 +217,7 @@ The reference above already uses my NVFP4 experts with 4-bit activations, so the
 | Vision encoder | `--mm-encoder-attn-backend TORCH_SDPA` | The wheel's FlashAttention has only CUDA 13.2 PTX, so it fails with `cudaErrorUnsupportedPtxVersion` on driver 580. |
 | Weight loading | The NVFP4 expert scales are tagged for the fork's legacy MoE loader | Without that, loading stops with `quant method must be one of [...]`. |
 
-My engine changes are one diff against the fork: [`patches/nemochonk-sm121.diff`](patches/nemochonk-sm121.diff), 11 files, +423 lines. The GDP kernels and adaptive top-k are a second: [`patches/gdp-adaptive-experts.diff`](patches/gdp-adaptive-experts.diff), 17 files. The hook for my sparse experts is a third, small one: [`patches/sparse-experts.diff`](patches/sparse-experts.diff), and running them beside the rest of the layer is a fourth: [`patches/expert-overlap.diff`](patches/expert-overlap.diff). The head screen is a small package in [`q2head/`](q2head/).
+My engine changes are one diff against the fork: [`patches/nemochonk-sm121.diff`](patches/nemochonk-sm121.diff), 11 files, +423 lines. The GDP kernels and adaptive top-k are a second: [`patches/gdp-adaptive-experts.diff`](patches/gdp-adaptive-experts.diff), 17 files. The prompt fix is [`patches/prompt-reading.diff`](patches/prompt-reading.diff). The hook for my sparse experts is a third, small one: [`patches/sparse-experts.diff`](patches/sparse-experts.diff), and running them beside the rest of the layer is a fourth: [`patches/expert-overlap.diff`](patches/expert-overlap.diff). The head screen is a small package in [`q2head/`](q2head/).
 
 ## Install
 
@@ -252,6 +254,7 @@ The first `start.sh` builds the 2-bit head screen from the checkpoint into `./st
 | --- | --- | --- |
 | `SPARSE_EXPERTS` | `1` | my sparse 4-bit kernel for decode steps of 1–8 tokens, `0` = FlashInfer's kernels |
 | `OVERLAP` | `1` | runs the sparse experts beside the rest of the layer when decoding (needs `SPARSE_EXPERTS=1`), `0` = one after the other |
+| `KEEP_ROWS` | `14` | expert layers (0–28) kept ready for prompts, about 0.8 GB each; `0` = more chat cache, slower prompts |
 | `TRUNK` | `nvfp4` | `mixed` = ten blocks stay FP8 (about 7–9% slower at one user, less drift), `fp8` = every trunk linear FP8 (slowest, closest to the original) |
 | `FP8_HEAD` | `1` | `0` = BF16 head |
 | `Q2_HEAD` | `1` | 2-bit head screen when decoding (needs `FP8_HEAD=1`), `0` = full head every step |

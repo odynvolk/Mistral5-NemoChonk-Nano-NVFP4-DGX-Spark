@@ -1,0 +1,46 @@
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py b/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py
+index 403de9a..ea8662f 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py
+@@ -166,6 +166,10 @@ class MistralNvfp4FusedMoE(ModelOptNvFp4FusedMoE):
+             return moe4.run(x, topk_weights, topk_ids)
+         if moe4 is not None:
+             moe4.expand(topk_ids)
++        if shared_experts is None and (moe4 is not None or x.shape[0] > 8):
++            # FlashInfer leaves slots marked -1 out of its expert buckets, so pruned experts cost nothing.
++            # Pointing them at another expert puts the same token in one bucket twice, which garbled some rows.
++            return super().apply(layer, x, topk_weights, topk_ids, None, None)
+         if os.environ.get("VLLM_ML5_MOE_ADAPTIVE_TOPK") == "1":
+             # Pruned slots (-1) reuse the row's top expert with weight 0, so the
+             # kernels read no extra expert weights and add exactly zero.
+@@ -192,6 +196,30 @@ class MistralNvfp4FusedMoE(ModelOptNvFp4FusedMoE):
+             moe_dispatch._FORCED_BACKEND = previous
+ 
+ 
++def _patch_prompt_router():
++    """Prompt router: BF16 x BF16 -> FP32 on tensor cores. The FP32 weights hold BF16 values, so products are exact."""
++    from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
++
++    stock = GateLinear.forward
++
++    def forward(self, x):
++        if x.shape[0] < 64 or x.dtype != torch.bfloat16 or self.weight.dtype != torch.float32:
++            return stock(self, x)
++        small = getattr(self, "_nemo_bf16", None)
++        if small is None:
++            small = self.weight.data.to(torch.bfloat16)
++            if not torch.equal(small.float(), self.weight.data):
++                raise RuntimeError("router weights are not BF16 values")
++            self._nemo_bf16 = small
++        return self._return(torch.mm(x, small.t(), out_dtype=torch.float32))
++
++    GateLinear.forward = forward
++
++
++if os.environ.get("NEMO_PROMPT_GATE", "1") == "1":
++    _patch_prompt_router()
++
++
+ class MistralFp8Head(Fp8PtpcOnlineLinearMethod):
+     def apply_with_output_dtype(self, layer, hidden_states, bias, dtype):
+         logits = self.apply(layer, hidden_states).to(dtype)
