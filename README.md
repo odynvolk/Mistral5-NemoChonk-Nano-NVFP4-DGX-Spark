@@ -1,6 +1,6 @@
 # Mistral 5 Nano (NemoChonk 95B-A7B) NVFP4 on One DGX Spark: ~91 tok/s single, ~204 tok/s at 4, 1M context
 
-> **Update, 25 December 2026: please pull and run `./build.sh` again.** Earlier versions had a bug that slightly garbled long prompts when `TOPK=adaptive` (the default), and this one fixes it. It also reads prompts faster: about 9% on my [Lean version](https://github.com/sojufx/Mistral5-Nano-Lean-NVFP4-DGX-Spark), which uses the same engine. The weights haven't changed. The speed and quality numbers below were measured before this fix. [What went wrong](https://github.com/sojufx/Mistral5-Nano-Lean-NVFP4-DGX-Spark#prompt-reading)
+> **Update, 25 December 2026: please pull and run `./build.sh` again.** Earlier versions had a bug that slightly garbled prompts when `TOPK=adaptive` (the default), and this one fixes it. It also reads prompts faster: about 9% on my [Lean version](https://github.com/sojufx/Mistral5-Nano-Lean-NVFP4-DGX-Spark), which uses the same engine. The weights haven't changed. The speed and quality numbers below were measured before this fix. [What went wrong](https://github.com/sojufx/Mistral5-Nano-Lean-NVFP4-DGX-Spark#prompt-reading)
 
 This is my production setup for [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark (GB10, sm_121). It uses my NVFP4 checkpoint [sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4](https://huggingface.co/sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4) and Mistral's vLLM fork with my patches for sm_121:
 
