@@ -8,7 +8,9 @@ MODEL_DIR=${MODEL_DIR:-$HOME/models/NemoChonk-Nano-95B-A7B-Preview-NVFP4}
 STATE_DIR=${STATE_DIR:-$PWD/state}   # holds the generated 2-bit head screen (~250 MB) and the autotune results
 IMAGE=${IMAGE:-nemochonk-spark:nvfp4}
 NAME=${NAME:-nemochonk}
+SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-nemochonk}
 PORT=${PORT:-8000}
+HOST=${HOST:-127.0.0.1}
 SPARSE_EXPERTS=${SPARSE_EXPERTS:-1} # 1 = my sparse 4-bit expert kernel for decode steps of 1-8 tokens, 0 = FlashInfer's kernels
 OVERLAP=${OVERLAP:-1}         # 1 = run the sparse experts beside the rest of the layer when decoding (needs SPARSE_EXPERTS=1), 0 = one after the other
 KEEP_ROWS=${KEEP_ROWS:-14}     # layers (0-28) that keep prompt-ready expert weights in memory: faster prompts, ~0.8 GB less chat cache each
@@ -73,11 +75,11 @@ fi
 docker run -d --name "$NAME" --restart unless-stopped --gpus all --ipc host --oom-score-adj 900 \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e NEMO_TRUNK="$TRUNK" -e NEMO_FP8_HEAD="$FP8_HEAD" -e NEMO_CALIBRATE=0 "${extra[@]}" \
-  -p "127.0.0.1:$PORT:8000" -v "$MODEL_DIR:/model:ro" \
-  "$IMAGE" serve /model --host 0.0.0.0 --port 8000 --served-model-name nemochonk \
+  -p "$HOST:$PORT:8000" -v "$MODEL_DIR:/model:ro" \
+  "$IMAGE" serve /model --host 0.0.0.0 --port 8000 --served-model-name "$SERVED_MODEL_NAME" \
   --tokenizer-mode mistral --config-format mistral --load-format mistral \
   --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice \
   --moe-backend flashinfer_cutlass --dtype bfloat16 --max-num-seqs "$SEQS" --enable-prompt-tokens-details \
   --max-num-batched-tokens "$PREFILL_CHUNK" --max-model-len "$CONTEXT" --gpu-memory-utilization "$MEMORY" \
   --mm-encoder-attn-backend TORCH_SDPA "${tune[@]}" "${spec[@]}" "$@"
-echo "started $NAME on 127.0.0.1:$PORT; first start takes ~5-10 minutes (load, JIT, CUDA graphs): docker logs -f $NAME"
+echo "started $NAME on $HOST:$PORT; first start takes ~5-10 minutes (load, JIT, CUDA graphs): docker logs -f $NAME"
