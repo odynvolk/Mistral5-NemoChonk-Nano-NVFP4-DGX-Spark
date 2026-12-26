@@ -1,0 +1,48 @@
+diff --git a/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py b/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py
+index ea8662f..46fbc52 100644
+--- a/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py
++++ b/vllm/models/mistral/mistral_large5/nvidia/nvfp4_routed_experts.py
+@@ -196,28 +196,39 @@ class MistralNvfp4FusedMoE(ModelOptNvFp4FusedMoE):
+             moe_dispatch._FORCED_BACKEND = previous
+ 
+ 
+-def _patch_prompt_router():
+-    """Prompt router: BF16 x BF16 -> FP32 on tensor cores. The FP32 weights hold BF16 values, so products are exact."""
++DECODE_GATE = os.environ.get("NEMO_DECODE_GATE", "1") == "1"
++
++
++def _patch_router():
++    """Expert router: BF16 x BF16 -> FP32 on tensor cores. The FP32 weights hold BF16 values, so products are exact."""
+     from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+ 
+     stock = GateLinear.forward
+ 
+     def forward(self, x):
+-        if x.shape[0] < 64 or x.dtype != torch.bfloat16 or self.weight.dtype != torch.float32:
++        rows = x.shape[0]
++        if (rows < 64 and not DECODE_GATE) or x.dtype != torch.bfloat16 or self.weight.dtype != torch.float32:
+             return stock(self, x)
+         small = getattr(self, "_nemo_bf16", None)
+         if small is None:
++            if torch.cuda.is_current_stream_capturing():
++                return stock(self, x)  # never allocate the copy inside a CUDA graph
+             small = self.weight.data.to(torch.bfloat16)
+             if not torch.equal(small.float(), self.weight.data):
+                 raise RuntimeError("router weights are not BF16 values")
+             self._nemo_bf16 = small
++        if rows <= 4 and x.dim() == 2:
++            # Up to 4 rows (decode), a dot-product kernel is the fastest.
++            from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import ll_bf16_gemm
++
++            return self._return(ll_bf16_gemm(x.contiguous(), small))
+         return self._return(torch.mm(x, small.t(), out_dtype=torch.float32))
+ 
+     GateLinear.forward = forward
+ 
+ 
+ if os.environ.get("NEMO_PROMPT_GATE", "1") == "1":
+-    _patch_prompt_router()
++    _patch_router()
+ 
+ 
+ class MistralFp8Head(Fp8PtpcOnlineLinearMethod):
