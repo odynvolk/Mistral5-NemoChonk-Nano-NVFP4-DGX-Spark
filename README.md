@@ -4,7 +4,7 @@
 
 This is my production setup for [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark (GB10, sm_121). It uses my NVFP4 checkpoint [sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4](https://huggingface.co/sojufx/NemoChonk-Nano-95B-A7B-Preview-NVFP4) and Mistral's vLLM fork with my patches for sm_121:
 
-- When writing (decode steps of 1–8 tokens), the routed experts run on **my own sparse 4-bit kernel** ([`moe4/`](moe4/)). It skips every weight that would be multiplied by zero, so it's faster and closer to exact than the stock 4-bit kernel. Prompts use FlashInfer's native FP4 kernels.
+- When writing (decode steps of 1–16 tokens), the routed experts run on **my own sparse 4-bit kernel** ([`moe4/`](moe4/)). It skips every weight that would be multiplied by zero, so it's faster and closer to exact than the stock 4-bit kernel. Prompts use FlashInfer's native FP4 kernels.
 - Those experts run **at the same time as the rest of their layer**, not after it.
 - The BF16 trunk is quantized to NVFP4 at load. Only the output head, the MTP layer and the sparse-attention indexer are FP8.
 - The output head is 8-bit and still returns FP32 logits. When decoding, a 2-bit copy screens the vocabulary first and the 8-bit head rescores only the candidates exactly.
@@ -209,7 +209,7 @@ The reference above already uses my NVFP4 experts with 4-bit activations, so the
 | Trunk linears | 200 projections in NVFP4 W4A4 (FlashInfer CUTLASS), quantized at load from the BF16 checkpoint | The sparse-attention indexer stays FP8 per-channel (CUTLASS). Activation scales: [`tuning/fp4-modules.json`](tuning/fp4-modules.json). The previous 152-projection list, with ten blocks in FP8, is [`tuning/fp4-modules-mixed.json`](tuning/fp4-modules-mixed.json). |
 | Output head | FP8 per-channel. The GEMM outputs BF16, which is cast to FP32 before the logits processor. | The model uses FP32 logits (`unemb_logits_in_fp32`), and vLLM refused any quantized head with a different head dtype. |
 | MTP | Depth 1. The drafter's linears are FP8; its head is a 32,768-row slice of the FP8 head ([`tuning/draft-vocab-32768.json`](tuning/draft-vocab-32768.json)). | A separate low-bit draft head hit the same CUDA 13.2 PTX problem in Marlin. Slicing needs no new kernel. |
-| Decode MoE | My sparse 4-bit kernel for 1–8 tokens ([`moe4/`](moe4/)), CUTLASS above that. The drafter, and `SPARSE_EXPERTS=0`, use the b12x static kernel with the clamped activation. | About half the expert bytes per token. CUTLASS's grouped GEMM is built for large batches. |
+| Decode MoE | My sparse 4-bit kernel for 1–16 tokens ([`moe4/`](moe4/)), CUTLASS above that. The drafter, and `SPARSE_EXPERTS=0`, use the b12x static kernel with the clamped activation. | About half the expert bytes per token. CUTLASS's grouped GEMM is built for large batches. |
 | Head screen | 2-bit group-64 copy (register-only FP16 dequant, no lookup table), margin 10 nats, cap 512, exact FP8 rescore ([`q2head/`](q2head/)) | The head was a fifth of every decode step. |
 | Sparse attention (DSA) | The fork's Triton sparse-MQA path, FP8 KV (`fp8_ds_mla`) | FlashMLA's SM100 kernels need tcgen05. |
 | Linear attention (GDP) | The fork's non-SM100 FLA/Triton path with fused decode and prefill kernels | |
@@ -252,7 +252,7 @@ The first `start.sh` builds the 2-bit head screen from the checkpoint into `./st
 
 | Variable | Default | |
 | --- | --- | --- |
-| `SPARSE_EXPERTS` | `1` | my sparse 4-bit kernel for decode steps of 1–8 tokens, `0` = FlashInfer's kernels |
+| `SPARSE_EXPERTS` | `1` | my sparse 4-bit kernel for decode steps of 1–16 tokens, `0` = FlashInfer's kernels |
 | `OVERLAP` | `1` | runs the sparse experts beside the rest of the layer when decoding (needs `SPARSE_EXPERTS=1`), `0` = one after the other |
 | `KEEP_ROWS` | `14` | expert layers (0–28) kept ready for prompts, about 0.8 GB each; `0` = more chat cache, slower prompts |
 | `TRUNK` | `nvfp4` | `mixed` = ten blocks stay FP8 (about 7–9% slower at one user, less drift), `fp8` = every trunk linear FP8 (slowest, closest to the original) |

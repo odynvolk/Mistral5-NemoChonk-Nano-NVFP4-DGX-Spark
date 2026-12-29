@@ -20,7 +20,7 @@ index 6686f4a..403de9a 100644
  
      def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
 +        moe4 = getattr(self, "_moe4", None)
-+        if moe4 is not None and 1 <= x.shape[0] <= 8 and shared_experts is None:
++        if moe4 is not None and 1 <= x.shape[0] <= 16 and shared_experts is None:
 +            return moe4.run(x, topk_weights, topk_ids)
 +        if moe4 is not None:
 +            moe4.expand(topk_ids)

@@ -1,4 +1,4 @@
-// Sparse 4-bit routed experts for decode steps of 1..8 tokens.
+// Sparse 4-bit routed experts for decode steps of 1..16 tokens.
 //
 // After Mistral's clamped squared ReLU about 83% of an expert's 4,096 middle activations are exactly zero, so only the
 // matching columns of the second matrix are read. The first matrix is read in place from FlashInfer's NVFP4 weights;
@@ -16,7 +16,7 @@
 #define NP 512
 #endif
 namespace {
-constexpr int LAT = 768, MID = 4096, TOPK = 10, MAX_T = 8, SLOTS = MAX_T * TOPK, P_MAX = 4;
+constexpr int LAT = 768, MID = 4096, TOPK = 10, MAX_T = 16, SLOTS = MAX_T * TOPK, P_MAX = 4;
 constexpr int PART = NP, PARTS = MID / PART, GROUP = 32;   // a block owns NP middle neurons, in groups of 32
 constexpr int COL = LAT / 2, GROUP_BYTES = (1 + GROUP) * COL; // scale column, then 32 code columns
 constexpr float H_SCALE = 128.0f;   // activations are at most 256, so scaled ones fit FP16
@@ -320,7 +320,8 @@ extern "C" int nemo_moe4_run(const void* w1, const void* m1, const void* w2, con
     auto q = (cudaStream_t)stream;
     auto s = (Scratch*)scratch;
     const int slots = T * TOPK;
-    plan<<<1, 96, 0, q>>>((const int32_t*)ids, (const float*)rw, s, slots);
+    static_assert(SLOTS <= 192, "plan() needs one thread per slot");
+    plan<<<1, 192, 0, q>>>((const int32_t*)ids, (const float*)rw, s, slots);
     prepare<<<T, LAT / 4, 0, q>>>((const __nv_bfloat16*)x, s);
     if (T == 1) launch<1>(w1, m1, w2, r2, rw, s, slots, q);
     else if (T == 2) launch<2>(w1, m1, w2, r2, rw, s, slots, q);
